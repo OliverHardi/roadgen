@@ -1,0 +1,2424 @@
+#include "view3d.hpp"
+
+#include "images.hpp"
+#include <filesystem>
+#include <cctype>
+#include <cstring>
+#include "gores.hpp"
+#include "surface.hpp"
+#include "mesh.hpp"
+#include "bridges.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <optional>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <array>
+
+namespace rg {
+namespace {
+
+constexpr int kGrid = 32;              // height samples per node side (cells)
+constexpr int kBorder = 2;             // samples of border round each tile: the morph target's normals at a node's
+                                       // edge difference the coarser level's samples, two of ours apart
+constexpr int kTileRes = kGrid + 1 + 2 * kBorder;  // heights per tile side: grid points plus the border
+constexpr int kWaterMesh = kGrid / 2;  // the water's mesh cells per node side (every other height sample)
+constexpr int kLayers = 2048;          // tile slots in the height array
+constexpr double kLeafSize = 64.0;     // level-0 node size (m): 2 m grid spacing
+constexpr int kTopLevel = 11;          // 131 km root nodes, range 524 km
+constexpr double kMorphStart = 0.7;    // fraction of a level's range where morphing begins
+
+
+struct FrameU {
+    float viewProj[16];
+    float cam[4];   // 0, 0, camera z, water level
+    float detail[4];  // camera xy mod kDetailPeriod, -, -
+    float canopy[4];  // the canopy shell: rises from, full by (m), height (m; 0: none), least woods cover
+};
+struct NodeU {
+    float node[4];   // origin - camera (x, y), size, layer
+    float morph[4];  // morph start, end, grid offset x, y
+    float grid[4];   // mesh cells per node side, -, -, -
+};
+constexpr int kMaxPortals = 16;
+struct FragU {
+    float sun[4];
+    float fogColor[4];
+    float params[4];  // fog density, water level, wireframe, portal count
+    float portals[3 * kMaxPortals][4];  // per portal: (face centre - camera xy, crown - camera z, half width), (dir xy, rise, wall), (grade, bank, -, -)
+    float ground[4];                    // terrain only: ground textures on (0 / 1), repeat near the camera (m), growing from (m), normal strength
+    float groundMore[4];                // the grass texture's mean colour (rgb), the repeat's growth rate
+    float wind[4];                      // terrain only: the grass's wind: direction (xy), strength, time x speed
+    float windMore[4];                  // ... the ground's bend by it, out to (m)
+    float grassMul[4];                  // terrain only: the grass's overall colour multiplier (rgb)
+    float camMod[4];                    // camera xy mod 4096 (the ground textures' frame), -, -
+    float canopyCol[4];                 // terrain only: the canopy's colour (rgb), -
+    float canopyMore[4];                // ... crown size (m), crown contrast, -, -
+};
+struct ObjU { float offset[4]; };
+
+const float kSun[3] = {0.45f, 0.35f, 0.82f};
+const float kSky[3] = {0.66f, 0.77f, 0.88f};
+
+SDL_GPUGraphicsPipeline* pipeline(Gpu& gpu, const char* vs, const char* fs, uint32_t stride,
+                                  std::initializer_list<SDL_GPUVertexAttribute> attrs, SDL_GPUTextureFormat colorFormat,
+                                  SDL_GPUSampleCount samples, bool wire = false, bool blend = false) {
+    SDL_GPUShader* v = gpu.shader(vs);
+    SDL_GPUShader* f = gpu.shader(fs);
+    if (!v || !f) return nullptr;
+    SDL_GPUVertexBufferDescription vb{};
+    vb.pitch = stride;
+    vb.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    std::vector<SDL_GPUVertexAttribute> at(attrs);
+    SDL_GPUColorTargetDescription ct{};
+    ct.format = colorFormat;
+    if (blend) {  // see-through (alpha), and no depth writes: what's under it still shows
+        ct.blend_state.enable_blend = true;
+        ct.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        ct.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        ct.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        ct.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        ct.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        ct.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    }
+    SDL_GPUGraphicsPipelineCreateInfo ci{};
+    ci.vertex_shader = v;
+    ci.fragment_shader = f;
+    ci.vertex_input_state.vertex_buffer_descriptions = &vb;
+    ci.vertex_input_state.num_vertex_buffers = 1;
+    ci.vertex_input_state.vertex_attributes = at.data();
+    ci.vertex_input_state.num_vertex_attributes = (uint32_t)at.size();
+    ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    ci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    ci.rasterizer_state.fill_mode = wire ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
+    ci.multisample_state.sample_count = samples;
+    ci.depth_stencil_state.enable_depth_test = true;
+    ci.depth_stencil_state.enable_depth_write = !blend;
+    ci.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;  // reversed-Z
+    ci.target_info.color_target_descriptions = &ct;
+    ci.target_info.num_color_targets = 1;
+    ci.target_info.has_depth_stencil_target = true;
+    ci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+    SDL_GPUGraphicsPipeline* p = SDL_CreateGPUGraphicsPipeline(gpu.device(), &ci);
+    if (!p) std::fprintf(stderr, "3D pipeline %s: %s\n", vs, SDL_GetError());
+    SDL_ReleaseGPUShader(gpu.device(), v);
+    SDL_ReleaseGPUShader(gpu.device(), f);
+    return p;
+}
+
+// Box (camera-relative) against the frustum planes (a, b, c, d: inside when >= 0).
+bool boxVisible(const double planes[5][4], double x0, double y0, double z0, double x1, double y1, double z1) {
+    for (int k = 0; k < 5; ++k) {
+        const double* p = planes[k];
+        const double x = p[0] >= 0 ? x1 : x0, y = p[1] >= 0 ? y1 : y0, z = p[2] >= 0 ? z1 : z0;
+        if (p[0] * x + p[1] * y + p[2] * z + p[3] < 0) return false;
+    }
+    return true;
+}
+double boxDist2(double x0, double y0, double z0, double x1, double y1, double z1) {  // from the origin (the camera)
+    auto d = [](double a, double b) { return a > 0 ? a : b < 0 ? -b : 0.0; };
+    const double dx = d(x0, x1), dy = d(y0, y1), dz = d(z0, z1);
+    return dx * dx + dy * dy + dz * dz;
+}
+
+// --- road meshes ---------------------------------------------------------
+
+
+
+
+// Paint: each run a band of its width, flat on the surface, a little above it.
+void paintLines(const std::vector<PaintLine>& lines, Builder& B, uint32_t white, uint32_t yellow) {
+    for (const PaintLine& pl : lines)
+        for (const std::vector<P3>& run : pl.runs)
+            for (size_t k = 0; k + 1 < run.size(); ++k) {
+                // Sideways at each end: across the run there (averaged at a joint).
+                auto across = [&](size_t q) {
+                    const P3 &a = run[q > 0 ? q - 1 : q], &b = run[q + 1 < run.size() ? q + 1 : q];
+                    const V2 d = normalize(V2{b.x - a.x, b.y - a.y});
+                    return V2{-d.y, d.x} * (0.5 * pl.width);
+                };
+                const V2 n0 = across(k), n1 = across(k + 1);
+                const P3 &p = run[k], &q = run[k + 1];
+                // (Left of the run's direction first: counter-clockwise from above.)
+                B.quad({p.x - n0.x, p.y - n0.y, p.z + 0.03}, {q.x - n1.x, q.y - n1.y, q.z + 0.03}, {q.x + n1.x, q.y + n1.y, q.z + 0.03},
+                       {p.x + n0.x, p.y + n0.y, p.z + 0.03}, pl.yellow ? yellow : white);
+            }
+}
+
+// --- Metal guardrail (W-beam): steel posts every 2 m with blockouts, the
+// rail on the traffic side of them, its W profile's two ridges facing the
+// traffic. Ends may turn down into the ground over 4 m (a buried terminal).
+struct RailPt {
+    P3 p;    // the post line, at the ground
+    V2 face; // unit, toward the traffic
+};
+
+void boxAt(Builder& B, const P3& c, V2 u, V2 v, double hu, double hv, double z0, double z1, uint32_t k) {
+    P3 q[8];
+    for (int i = 0; i < 8; ++i) {
+        const double su = (i & 1) ? hu : -hu, sv = (i & 2) ? hv : -hv;
+        q[i] = {c.x + u.x * su + v.x * sv, c.y + u.y * su + v.y * sv, (i & 4) ? z1 : z0};
+    }
+    B.quad(q[0], q[1], q[3], q[2], k), B.quad(q[4], q[5], q[7], q[6], k);
+    B.quad(q[0], q[1], q[5], q[4], k), B.quad(q[2], q[3], q[7], q[6], k);
+    B.quad(q[0], q[2], q[6], q[4], k), B.quad(q[1], q[3], q[7], q[5], k);
+}
+
+// lod 1 (far): the rail as one flat band, no posts.
+void buildGuardrail(Builder& B, const std::vector<RailPt>& pts, bool downStart, bool downEnd, int lod = 0) {
+    if (pts.size() < 2) return;
+    const uint32_t steel = col(168, 172, 175), post = col(118, 122, 126), block = col(96, 98, 100);
+    // The W profile: (out from the post line toward the traffic, height).
+    struct PP { double t, h; };
+    static const PP prof[] = {{0.20, 0.76}, {0.24, 0.745}, {0.28, 0.70}, {0.28, 0.665}, {0.245, 0.61},
+                              {0.28, 0.555}, {0.28, 0.52}, {0.24, 0.475}, {0.20, 0.46}};
+    constexpr int kP = sizeof(prof) / sizeof(prof[0]);
+    std::vector<double> len(pts.size(), 0.0);
+    for (size_t i = 1; i < pts.size(); ++i) len[i] = len[i - 1] + std::hypot(pts[i].p.x - pts[i - 1].p.x, pts[i].p.y - pts[i - 1].p.y);
+    const double L = len.back();
+    if (L < 1.0) return;
+    constexpr double kTurn = 4.0;
+    auto sink = [&](double s) {  // how far the rail is lowered (m)
+        double f = 0;
+        if (downStart) f = std::max(f, 1.0 - s / kTurn);
+        if (downEnd) f = std::max(f, 1.0 - (L - s) / kTurn);
+        return 0.72 * std::clamp(f, 0.0, 1.0);
+    };
+    auto P = [&](size_t i, int j) {
+        const RailPt& q = pts[i];
+        return P3{q.p.x + q.face.x * prof[j].t, q.p.y + q.face.y * prof[j].t, q.p.z + prof[j].h - sink(len[i])};
+    };
+    if (lod >= 1) {
+        for (size_t i = 0; i + 1 < pts.size(); ++i) B.quad(P(i, 0), P(i, kP - 1), P(i + 1, kP - 1), P(i + 1, 0), steel);
+        return;
+    }
+    for (size_t i = 0; i + 1 < pts.size(); ++i)
+        for (int j = 0; j + 1 < kP; ++j) B.quad(P(i, j), P(i, j + 1), P(i + 1, j + 1), P(i + 1, j), steel);
+    // Posts every 2 m (not in the turned-down ends), each with its blockout.
+    const int n = std::max(1, (int)std::round(L / 2.0));
+    size_t i = 0;
+    for (int k = 0; k <= n; ++k) {
+        const double s = L * k / n;
+        if (sink(s) > 0.2) continue;
+        while (i + 2 < pts.size() && len[i + 1] < s) ++i;
+        const double f = std::clamp((s - len[i]) / std::max(1e-9, len[i + 1] - len[i]), 0.0, 1.0);
+        const RailPt &a = pts[i], &b = pts[i + 1];
+        const P3 c{a.p.x + (b.p.x - a.p.x) * f, a.p.y + (b.p.y - a.p.y) * f, a.p.z + (b.p.z - a.p.z) * f};
+        V2 face{a.face.x + (b.face.x - a.face.x) * f, a.face.y + (b.face.y - a.face.y) * f};
+        face = face * (1.0 / std::max(1e-9, std::hypot(face.x, face.y)));
+        const V2 along{-face.y, face.x};
+        boxAt(B, c, face, along, 0.05, 0.075, c.z - 0.5, c.z + 0.72, post);
+        boxAt(B, {c.x + face.x * 0.125, c.y + face.y * 0.125, 0}, face, along, 0.075, 0.07, c.z + 0.48, c.z + 0.70, block);
+    }
+}
+
+// A float as a half float (no subnormals: they're flushed to zero).
+uint16_t toHalf(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint16_t sign = (uint16_t)((x >> 16) & 0x8000u);
+    const int e = (int)((x >> 23) & 0xff) - 127 + 15;
+    if (e <= 0) return sign;
+    if (e >= 31) return (uint16_t)(sign | 0x7c00u);
+    const uint32_t m = (x & 0x7fffffu) + 0x1000u;  // (rounded)
+    return (uint16_t)(sign + ((uint32_t)e << 10) + (m >> 13));
+}
+
+// lod: 0 full; 1 (past ~500 m) rails as a band without posts, tunnels
+// without ribs, lights or fans; 2 (past ~2 km) no rails, lines, verges or
+// tunnel tube (the shell by the mouths stays), a dirt track as one band. The
+// stations are the same at every detail, so pieces at different details meet.
+void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, double s1, const std::vector<GoreSpan>& gores, int lod) {
+    uint32_t asphalt = r.roadClass == kCountry ? col(78, 78, 80) : col(58, 60, 64), shoulder = col(112, 112, 108);
+    const uint32_t white = col(235, 235, 235), yellow = col(230, 190, 50), concrete = col(176, 176, 170),
+                   gravel = col(128, 120, 104);
+    if (std::getenv("RG_DEBUG_ROADCOL")) {  // a colour per road: lanes dark, shoulders light
+        const uint64_t h = hashCombine((uint64_t)r.key.tier * 977 + (uint64_t)r.key.ax, hashCombine((uint64_t)r.key.ay * 131 + (uint64_t)r.key.bx, (uint64_t)r.key.by)) * 0x9E3779B97F4A7C15ull;
+        const int R = 40 + (int)(h % 160), G = 40 + (int)((h >> 8) % 160), Bl = 40 + (int)((h >> 16) % 160);
+        asphalt = col(R / 2, G / 2, Bl / 2);
+        shoulder = col(R, G, Bl);
+    }
+    const RoadSurface Sf = roadSurface(r, s0, s1, gores);
+    const std::vector<double>& ss = Sf.ss;
+    const std::vector<Sta>& S = Sf.st;
+    const size_t m = ss.size();
+    auto at = [&](size_t k, double l, double dz) { return Sf.at(k, l, dz); };
+    auto atS = [&](double s, double l, double dz) -> P3 {
+        const Sta q = staAt(r, s);
+        const V2 p = q.p + q.n * l;
+        return {p.x, p.y, q.z - q.bank * l + dz};
+    };
+    auto edgeL = [&](size_t k) { return Sf.edge[1][k]; };
+    auto edgeR = [&](size_t k) { return Sf.edge[0][k]; };
+    auto nearest = [&](double s) {
+        size_t k = 0;
+        while (k + 1 < m && std::abs(ss[k + 1] - s) < std::abs(ss[k] - s)) ++k;
+        return k;
+    };
+
+    // Dirt (country roads far from the main roads): the pavement drawn as
+    // bands across it instead of lane strips, each blending from its paved
+    // colour (lane or shoulder) to the track's (verge, rut, grass between
+    // the ruts) with how much dirt there is at each station.
+    bool anyDirt = false;
+    for (size_t k = 0; k < m && !anyDirt; ++k) anyDirt = r.dirtAt(ss[k]) > 0.001f;
+    if (anyDirt) {
+        const uint32_t dGrass = col(104, 118, 64), dRut = col(112, 92, 66), dTrack = col(142, 126, 96), dVerge = col(118, 120, 78);
+        constexpr int kB = 10;
+        auto lats = [&](size_t k, double* out) {
+            const double eR = edgeR(k), eL = edgeL(k), tR = -r.xs.travelEdge(0, ss[k]), tL = r.xs.travelEdge(1, ss[k]);
+            const double v[kB] = {eR, tR, -1.55, -0.95, -0.35, 0.35, 0.95, 1.55, tL, eL};
+            for (int i = 0; i < kB; ++i) out[i] = std::clamp(v[i], eR, eL);
+            std::sort(out, out + kB);
+        };
+        // (Alpha: 255 less the grass in it, which road.frag draws with the
+        // ground's grass texture: between the ruts, and some on the verges.)
+        auto bandCol = [&](size_t k, double lo, double hi) {
+            const double mid = 0.5 * (lo + hi), a = std::abs(mid), d = r.dirtAt(ss[k]);
+            const bool lane = mid > -r.xs.travelEdge(0, ss[k]) && mid < r.xs.travelEdge(1, ss[k]);
+            const uint32_t paved = lane ? asphalt : shoulder, dirt = a < 0.35 ? dGrass : a < 0.95 ? dRut : a < 1.55 ? dTrack : dVerge;
+            const double g = d * (a < 0.35 ? 1.0 : a < 1.55 ? 0.0 : 0.6);
+            return (mixCol(paved, dirt, d) & 0x00ffffffu) | ((uint32_t)std::lround(255.0 * (1.0 - g)) << 24);
+        };
+        double l0[kB], l1[kB];
+        if (lod >= 2) {  // (one band: the track's colour, blending from the pavement's)
+            auto c = [&](size_t k) { return (mixCol(asphalt, dTrack, r.dirtAt(ss[k])) & 0x00ffffffu) | 0xff000000u; };
+            for (size_t k = 0; k + 1 < m; ++k)
+                B.quad4(at(k, edgeR(k), 0), at(k + 1, edgeR(k + 1), 0), at(k + 1, edgeL(k + 1), 0), at(k, edgeL(k), 0), c(k), c(k + 1), c(k + 1), c(k));
+        }
+        for (size_t k = 0; k + 1 < m && lod < 2; ++k) {
+            lats(k, l0);
+            lats(k + 1, l1);
+            for (int i = 0; i + 1 < kB; ++i) {
+                if (l0[i + 1] - l0[i] < 1e-4 && l1[i + 1] - l1[i] < 1e-4) continue;
+                const uint32_t c0 = bandCol(k, l0[i], l0[i + 1]), c1 = bandCol(k + 1, l1[i], l1[i + 1]);
+                B.quad4(at(k, l0[i], 0), at(k + 1, l1[i], 0), at(k + 1, l1[i + 1], 0), at(k, l0[i + 1], 0), c0, c1, c1, c0);
+            }
+        }
+    }
+    // Surfaces; a grass median isn't drawn (the ground shows through, with
+    // its own grass), a paved one carries a concrete barrier.
+    // (Not over a divided road's twin bridge decks: the gap between them.)
+    std::vector<uint8_t> gapSeg(m, 0);
+    if (r.xs.divided())
+        for (const BridgeRun& b : bridgeRuns(r)) {
+            if (!twinDecks(r, b)) continue;
+            for (size_t k = 0; k + 1 < m; ++k) {
+                const double sm = 0.5 * (ss[k] + ss[k + 1]);
+                if (sm > b.sA && sm < b.sB) gapSeg[k] = 1;
+            }
+        }
+    // (Neighbouring strips of one colour, one edge's on the other's at both
+    // ends of a segment, drawn as one quad: the surface is flat across.)
+    {
+        std::vector<const RoadSurface::Strip*> qs;
+        for (const RoadSurface::Strip& q : Sf.strips) {
+            if (anyDirt && (q.paint == Paint::Asphalt || q.paint == Paint::Shoulder)) continue;  // (drawn above)
+            if (q.paint == Paint::GrassMedian) continue;
+            qs.push_back(&q);
+        }
+        auto colOf = [&](const RoadSurface::Strip& q) { return q.paint == Paint::Asphalt ? asphalt : shoulder; };
+        auto same = [](const P3& a, const P3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+        std::vector<uint8_t> used(qs.size());
+        for (size_t k = 0; k + 1 < m; ++k) {
+            std::fill(used.begin(), used.end(), 0);
+            auto drawn = [&](size_t i) {
+                const RoadSurface::Strip& q = *qs[i];
+                return q.on[k] && !(gapSeg[k] && q.paint == Paint::PavedMedian);
+            };
+            for (size_t i = 0; i < qs.size(); ++i) {
+                if (used[i] || !drawn(i)) continue;
+                used[i] = 1;
+                const uint32_t c = colOf(*qs[i]);
+                P3 a0 = qs[i]->a[k], a1 = qs[i]->a[k + 1], b0 = qs[i]->b[k], b1 = qs[i]->b[k + 1];
+                for (bool grew = true; grew;) {  // (either way across)
+                    grew = false;
+                    for (size_t j = 0; j < qs.size(); ++j) {
+                        if (used[j] || !drawn(j) || colOf(*qs[j]) != c) continue;
+                        const RoadSurface::Strip& o = *qs[j];
+                        if (same(o.a[k], b0) && same(o.a[k + 1], b1)) b0 = o.b[k], b1 = o.b[k + 1], used[j] = 1, grew = true;
+                        else if (same(o.b[k], a0) && same(o.b[k + 1], a1)) a0 = o.a[k], a1 = o.a[k + 1], used[j] = 1, grew = true;
+                    }
+                }
+                B.quad(a0, b0, b1, a1, c);
+            }
+        }
+    }
+    for (size_t k = 0; k + 1 < m; ++k) {
+        if (!Sf.barrier[k] || gapSeg[k]) continue;
+        B.quad(at(k, -0.3, 0), at(k, -0.25, 0.85), at(k + 1, -0.25, 0.85), at(k + 1, -0.3, 0), concrete);
+        B.quad(at(k, 0.3, 0), at(k, 0.25, 0.85), at(k + 1, 0.25, 0.85), at(k + 1, 0.3, 0), concrete);
+        B.quad(at(k, -0.25, 0.85), at(k, 0.25, 0.85), at(k + 1, 0.25, 0.85), at(k + 1, -0.25, 0.85), concrete);
+    }
+    if (lod < 2) paintLines(Sf.lines, B, white, yellow);
+
+    // Tunnels: the tube over segments touching a tunnel sample (so it starts
+    // at the portal's face). Its cross-section is swept along the road: a
+    // country road's is a rounded bore (short walls, a semicircular vault),
+    // a highway's tall walls with walkways and a low vault. Inside: support
+    // ribs, lights, (long highway tunnels) jet fans; near the mouths, where
+    // the tube may stand out of the slope, an outer shell.
+    {
+        const bool country = r.roadClass == kCountry && !r.isRamp;
+        const TunnelShape tsh = tunnelShape(country ? kCountry : kHighway);
+        const uint32_t tile = col(206, 204, 192), wallC = col(160, 158, 150), vaultC = col(92, 92, 94), walk = col(150, 150, 146),
+                       ribC = col(132, 130, 124), lamp = col(255, 236, 170), fan = col(70, 72, 76), stone = col(150, 140, 122),
+                       shellC = col(140, 136, 128);
+        // The section at a station: points from the right wall's foot, up,
+        // over the vault and down to the left wall's foot; (lateral, height
+        // over the road, colour of the face from it to the next).
+        struct SP { double l, dz; uint32_t c; };
+        auto section = [&](double eL, double eR) {
+            std::vector<SP> v;
+            const double L = eL + tsh.side, R = eR - tsh.side, mid = 0.5 * (L + R), w = 0.5 * (L - R);
+            const double kerb = country ? 0.15 : 0.25;
+            const uint32_t wallCol = country ? wallC : tile;  // (a highway's walls tiled; one plane each, no bands)
+            v.push_back({eR, 0.0, walk});
+            v.push_back({eR, kerb, walk});
+            v.push_back({R, kerb, wallCol});
+            const int nArc = country ? 16 : 12;
+            for (int i = 0; i <= nArc; ++i) {
+                const double th = M_PI * (1.0 - (double)i / nArc);  // right (pi) to left (0)
+                v.push_back({mid + w * std::cos(th), tsh.wall + tsh.riseFor(w) * std::sin(th), i < nArc ? vaultC : wallCol});
+            }
+            v.push_back({L, kerb, walk});
+            v.push_back({eL, kerb, walk});
+            v.push_back({eL, 0.0, walk});
+            // walls (not the vault) keep their own colour going up
+            for (size_t i = 0; i + 1 < v.size(); ++i)
+                if (std::abs(v[i].l - v[i + 1].l) < 1e-6 && v[i + 1].dz <= tsh.wall + 1e-6 && v[i].dz >= kerb - 1e-6 && v[i].c == vaultC) v[i].c = wallCol;
+            return v;
+        };
+        // Inward offset of each section point (toward the tube's inside).
+        auto inset = [&](const std::vector<SP>& v, double d) {
+            std::vector<SP> o = v;
+            for (size_t i = 0; i < v.size(); ++i) {
+                const SP &a = v[i > 0 ? i - 1 : i], &b = v[i + 1 < v.size() ? i + 1 : i];
+                double dl = b.l - a.l, dz = b.dz - a.dz;
+                const double n = std::max(1e-9, std::hypot(dl, dz));
+                o[i].l += dz / n * d;
+                o[i].dz += -dl / n * d;
+            }
+            return o;
+        };
+        // (From the last ground sample before a tunnel on: the tube starts at the portal's face.)
+        auto tunnelSeg = [&](size_t k) {
+            const double sm = 0.5 * (ss[k] + ss[k + 1]) / r.step;
+            const size_t i = std::min(r.kind.size() - 1, (size_t)std::max(0.0, std::floor(sm))), j = std::min(r.kind.size() - 1, i + 1);
+            return r.kind[i] == kTunnel || r.kind[j] == kTunnel;
+        };
+        std::vector<std::vector<SP>> secs(m);
+        for (size_t k = 0; k < m; ++k)
+            if ((k + 1 < m && tunnelSeg(k)) || (k > 0 && tunnelSeg(k - 1))) secs[k] = section(edgeL(k), edgeR(k));
+        // Distance from each station to the nearest mouth (for the shell).
+        std::vector<double> toMouth(m, 1e9);
+        for (size_t k = 0; k + 1 < m; ++k)
+            if ((S[k].kind == kTunnel) != (S[k + 1].kind == kTunnel))
+                for (size_t q = 0; q < m; ++q) toMouth[q] = std::min(toMouth[q], std::abs(ss[q] - ss[k]));
+        for (size_t k = 0; k + 1 < m; ++k) {
+            if (!tunnelSeg(k)) continue;
+            const std::vector<SP>&a = secs[k], &b = secs[k + 1];
+            for (size_t i = 0; i + 1 < a.size() && lod < 2; ++i)
+                B.quad(at(k, a[i].l, a[i].dz), at(k + 1, b[i].l, b[i].dz), at(k + 1, b[i + 1].l, b[i + 1].dz), at(k, a[i + 1].l, a[i + 1].dz), a[i].c);
+            if (toMouth[k] < 45.0) {  // the shell: walls and vault 0.7 m out, from the ground up
+                const std::vector<SP> oa = inset(a, -0.7), ob = inset(b, -0.7);
+                for (size_t i = 2; i + 3 < a.size(); ++i)  // (skip the walkways)
+                    B.quad(at(k, oa[i].l, oa[i].dz), at(k + 1, ob[i].l, ob[i].dz), at(k + 1, ob[i + 1].l, ob[i + 1].dz), at(k, oa[i + 1].l, oa[i + 1].dz),
+                           country ? stone : shellC);
+                for (size_t i : {(size_t)2, a.size() - 3}) {  // down into the ground beside the walls
+                    const double lo = -3.0;
+                    B.quad(at(k, oa[i].l, oa[i].dz), at(k + 1, ob[i].l, ob[i].dz), at(k + 1, ob[i].l, lo), at(k, oa[i].l, lo), country ? stone : shellC);
+                }
+            }
+        }
+        // Support ribs: a band of the section stood 0.3 m in, 0.7 m long.
+        auto sectionAt = [&](double s, size_t& k) {
+            k = nearest(s);
+            return section(edgeL(k), edgeR(k));
+        };
+        auto P3at = [&](double s, const SP& p) { return atS(s, p.l, p.dz); };
+        const double ribEvery = country ? 18.0 : 15.0, ribLen = 0.7, ribIn = country ? 0.25 : 0.3;
+        for (double s = std::ceil(s0 / ribEvery) * ribEvery; s + ribLen <= s1 && lod == 0; s += ribEvery) {
+            size_t k;
+            const std::vector<SP> v = sectionAt(s, k);
+            if (k + 1 >= m || S[k].kind != kTunnel || toMouth[k] < 8.0) continue;
+            const std::vector<SP> in = inset(v, ribIn);
+            for (size_t i = 2; i + 3 < v.size(); ++i) {
+                B.quad(P3at(s, in[i]), P3at(s + ribLen, in[i]), P3at(s + ribLen, in[i + 1]), P3at(s, in[i + 1]), ribC);   // face
+                B.quad(P3at(s, v[i]), P3at(s, in[i]), P3at(s, in[i + 1]), P3at(s, v[i + 1]), ribC);                         // ends
+                B.quad(P3at(s + ribLen, v[i]), P3at(s + ribLen, in[i]), P3at(s + ribLen, in[i + 1]), P3at(s + ribLen, v[i + 1]), ribC);
+            }
+        }
+        // Lights: along the crown (country), two rows at the vault's springing (highway).
+        for (double s = std::ceil(s0 / 8.0) * 8.0; s + 3.0 <= s1 && lod == 0; s += 8.0) {
+            size_t k;
+            const std::vector<SP> v = sectionAt(s, k);
+            if (k + 1 >= m || S[k].kind != kTunnel || std::fmod(s, ribEvery) < ribLen + 0.5) continue;
+            const std::vector<SP> in = inset(v, 0.06);
+            const size_t base = 3, nArc = country ? 16 : 12;
+            std::vector<size_t> at_ = country ? std::vector<size_t>{base + nArc / 2} : std::vector<size_t>{base + 2, base + nArc - 3};
+            if (country && std::fmod(s, 16.0) > 1.0) continue;
+            for (size_t i : at_) B.quad(P3at(s, in[i]), P3at(s + (country ? 1.2 : 3.0), in[i]), P3at(s + (country ? 1.2 : 3.0), in[i + 1]), P3at(s, in[i + 1]), lamp);
+        }
+        // Jet fans in long highway tunnels: pairs under the vault every 150 m.
+        if (!country && lod == 0)
+            for (double s = std::ceil(s0 / 150.0) * 150.0; s + 4.0 <= s1; s += 150.0) {
+                size_t k;
+                const std::vector<SP> v = sectionAt(s, k);
+                if (k + 1 >= m || S[k].kind != kTunnel || toMouth[k] < 100.0) continue;
+                const double L = edgeL(k) + tsh.side, R = edgeR(k) - tsh.side, mid = 0.5 * (L + R), w = 0.5 * (L - R);
+                for (double u : {-0.35 * w, 0.35 * w}) {
+                    const double top = tsh.ceiling(u, w) - 0.3, bot = top - 1.1, l0 = mid + u - 0.55, l1 = mid + u + 0.55;
+                    const P3 c[8] = {atS(s, l0, bot), atS(s, l1, bot), atS(s, l1, top), atS(s, l0, top),
+                                     atS(s + 4.0, l0, bot), atS(s + 4.0, l1, bot), atS(s + 4.0, l1, top), atS(s + 4.0, l0, top)};
+                    B.quad(c[0], c[1], c[5], c[4], fan); B.quad(c[3], c[2], c[6], c[7], fan);
+                    B.quad(c[0], c[3], c[7], c[4], fan); B.quad(c[1], c[2], c[6], c[5], fan);
+                    B.quad(c[0], c[1], c[2], c[3], col(40, 40, 42)); B.quad(c[4], c[5], c[6], c[7], col(40, 40, 42));
+                }
+            }
+    }
+
+    // Bridges: deck edges, underside, parapets, piers (segments touching a bridge sample).
+    auto bridgeSeg = [&](size_t k) { return S[k].kind == kBridge || S[k + 1].kind == kBridge; };
+
+    // Gravel verges sloping from the paved edges down into the ground (on
+    // ground only; not where a gore takes over the edge).
+    for (size_t k = 0; k + 1 < m && lod < 2; ++k) {
+        if (bridgeSeg(k) || S[k].kind == kTunnel || S[k + 1].kind == kTunnel) continue;
+        for (int e = 0; e < 2; ++e) {
+            if (Sf.gored[e == 0 ? 1 : 0][k]) continue;
+            const double sg = e == 0 ? 1.0 : -1.0;
+            auto E = [&](size_t q) { return e == 0 ? edgeL(q) : edgeR(q); };
+            B.quad(at(k, E(k), 0), at(k, E(k) + sg * kVergeWidth, -kVergeDrop), at(k + 1, E(k + 1) + sg * kVergeWidth, -kVergeDrop),
+                   at(k + 1, E(k + 1), 0), gravel);
+        }
+    }
+
+    // Guardrails on paved country roads: on the outside of a curve where
+    // the ground beside falls away, and either side above a big drop (the
+    // natural ground out past the verge against the pavement's edge); on
+    // ground only (bridges have parapets), not along a gore.
+    if (r.roadClass == kCountry && !r.isRamp && m >= 3 && lod < 2) {
+        std::vector<double> kappa(m, 0.0);  // curvature (+: turning left)
+        for (size_t k = 1; k + 1 < m; ++k) {
+            const V2 a = S[k].p - S[k - 1].p, b = S[k + 1].p - S[k].p;
+            const double la = std::hypot(a.x, a.y), lb = std::hypot(b.x, b.y);
+            if (la > 1e-6 && lb > 1e-6) kappa[k] = (a.x * b.y - a.y * b.x) / (la * lb) / (0.5 * (la + lb));
+        }
+        for (int e = 0; e < 2; ++e) {
+            const double sg = e == 0 ? 1.0 : -1.0;  // (left edge: +n)
+            auto E = [&](size_t q) { return e == 0 ? edgeL(q) : edgeR(q); };
+            std::vector<uint8_t> need(m, 0);
+            for (size_t k = 0; k < m; ++k) {
+                if (S[k].kind != kGround || r.dirtAt(ss[k]) > 0.5f) continue;
+                if ((k + 1 < m && Sf.gored[e == 0 ? 1 : 0][k]) || (k > 0 && Sf.gored[e == 0 ? 1 : 0][k - 1])) continue;
+                const P3 edge = at(k, E(k), 0);
+                auto drop = [&](double out) {
+                    const V2 q = S[k].p + S[k].n * (E(k) + sg * out);
+                    return edge.z - T.height(q.x, q.y);
+                };
+                const double d1 = drop(kVergeWidth + 3.0), d2 = drop(kVergeWidth + 10.0);
+                const bool outside = kappa[k] * sg < 0.0 && std::abs(kappa[k]) > 1.0 / 300.0;
+                need[k] = d1 > 3.5 || d2 > 8.0 || (outside && (d1 > 1.8 || d2 > 4.0));
+            }
+            // Runs: gaps under 15 m closed, runs under 15 m dropped, then a station more each end.
+            auto runs = [&](uint8_t v, auto&& fn) {
+                for (size_t k = 0; k < m;) {
+                    if (need[k] != v) { ++k; continue; }
+                    size_t j = k;
+                    while (j + 1 < m && need[j + 1] == v) ++j;
+                    fn(k, j);
+                    k = j + 1;
+                }
+            };
+            runs(0, [&](size_t a, size_t b) {
+                if (a > 0 && b + 1 < m && ss[b + 1] - ss[a - 1] < 15.0)
+                    for (size_t q = a; q <= b; ++q) need[q] = S[q].kind == kGround ? 1 : 0;
+            });
+            runs(1, [&](size_t a, size_t b) {
+                if (ss[b] - ss[a] < 15.0)
+                    for (size_t q = a; q <= b; ++q) need[q] = 0;
+            });
+            runs(1, [&](size_t a, size_t b) {
+                const size_t a2 = a > 0 && S[a - 1].kind == kGround ? a - 1 : a, b2 = b + 1 < m && S[b + 1].kind == kGround ? b + 1 : b;
+                std::vector<RailPt> pts;
+                for (size_t q = a2; q <= b2; ++q) {
+                    const double l = E(q) + sg * 0.35;
+                    const P3 p = at(q, l, -kVergeDrop * 0.35 / kVergeWidth);
+                    pts.push_back({p, S[q].n * -sg});
+                }
+                // (Against a bridge's parapet: no turned-down end there.)
+                const bool bridgeA = a2 > 0 && S[a2 - 1].kind == kBridge, bridgeB = b2 + 1 < m && S[b2 + 1].kind == kBridge;
+                buildGuardrail(B, pts, !bridgeA, !bridgeB, lod);
+            });
+        }
+    }
+    // (Bridge structures: buildBridges.)
+}
+
+// Bridge abutments: a wall under each deck end, and wing walls along both
+// edges back from it for as far as the stamp walls the ground in (it drops
+// to the natural ground right outside them). Fill: a wall from below ground
+// to a 0.9 m parapet; cut: a thick wall up to the natural ground.
+void buildAbutments(const Road& r, const Terrain& T, Builder& B, double s0, double s1, const Stamp& st) {
+    if (st.pts.size() < 2) return;
+    const uint32_t concrete = col(176, 176, 170), concreteDark = col(150, 150, 145);
+    size_t i0, i1;
+    drawRange(r, i0, i1);
+    auto wallAt = [&](double s) {
+        const double f = s / r.step - (double)i0;
+        if (f < 0 || f > (double)st.pts.size() - 1) return 0.0;
+        const size_t a = std::min(st.pts.size() - 2, (size_t)f);
+        return lerp((double)st.pts[a].wall, (double)st.pts[a + 1].wall, f - a);
+    };
+    auto edge = [&](double s, int side) {  // signed paved edge
+        const double o = r.xs.pavedEdge(side, s);
+        return side == 1 ? o : -o;
+    };
+    auto P = [&](const Sta& q, double l, double z) {
+        const V2 p = q.p + q.n * l;
+        return P3{p.x, p.y, z};
+    };
+    for (size_t k = 0; k < st.pts.size(); ++k) {
+        const StampPt& ap = st.pts[k];
+        if (!ap.abut) continue;
+        const double sA = (double)(i0 + k) * r.step;
+        if (sA < s0 - 0.01 || sA > s1 + 0.01) continue;
+        for (int toward : {1, -1}) {
+            if (!(ap.abut & (toward > 0 ? 1 : 2))) continue;
+            // Stations: the abutment face, then back along the wing walls.
+            // (tallied as a bridge's when this end is done, unless it's a tunnel's: road)
+            struct Tally {
+                Builder& B;
+                size_t v0;
+                bool tunnel;
+                ~Tally() { if (!tunnel) B.bridgeVerts += (B.out.size() - v0) / 16; }
+            };
+            const long knT = (long)(i0 + k) + toward;
+            const Tally tally{B, B.out.size(), knT >= 0 && knT < (long)r.kind.size() && r.kind[knT] == kTunnel};
+            std::vector<double> ss{sA + 0.3 * toward};
+            for (double u = 0; u < 30.0; u += 1.0) {
+                const double s = sA - toward * u;
+                if (s < s0 - 0.01 || s > s1 + 0.01) break;
+                const double w = wallAt(s);
+                ss.push_back(s);
+                if (w <= 0.002) break;
+            }
+            if (ss.size() < 2) continue;
+            const Sta qa = staAt(r, ss[0]);
+            const long kn0 = (long)(i0 + k) + toward;
+            // Stone by a country road's tunnel portal, stone arch or truss.
+            bool stoneWings = r.roadClass == kCountry && !r.isRamp && kn0 >= 0 && kn0 < (long)r.kind.size() && r.kind[kn0] == kTunnel;
+            if (BridgeRun br; !stoneWings && bridgeAtAbutment(r, i0 + k, br)) {
+                const BridgeType bt = bridgeType(r, T, br);
+                stoneWings = bt == BridgeType::StoneArch || bt == BridgeType::SteelTruss;
+            }
+            const uint32_t wingC = stoneWings ? col(150, 140, 122) : concrete, wingDark = stoneWings ? col(124, 116, 100) : concreteDark;
+            for (int side = 0; side < 2; ++side) {
+                const double sg = side == 1 ? 1.0 : -1.0;
+                struct WP { P3 inB, inT, outT, outB; };
+                std::vector<WP> wp;
+                for (double s : ss) {
+                    const Sta q = staAt(r, s);
+                    const double E = edge(s, side), road = q.z - q.bank * E, W = wallAt(std::clamp(s, sA - 30.0, sA + 30.0));
+                    const V2 po = q.p + q.n * (E + sg * 0.3);
+                    const double nat = T.height(po.x, po.y);
+                    const bool cut = nat > road + 0.3 && W > 0.05;
+                    const double lo = E + sg * (cut ? kWallOut + 0.3 : 0.3), li = E - sg * 0.4;
+                    const double top = cut ? std::max(road + 0.9, road + (nat - road) * W + 0.3) : road + 0.9;
+                    const double bot = std::min(nat, road) - 14.0;  // well into the ground (a site may grade it below natural)
+                    wp.push_back({P(q, li, q.z - q.bank * li - 0.05), P(q, li, top), P(q, lo, top), P(q, lo, bot)});
+                }
+                for (size_t m = 0; m + 1 < wp.size(); ++m) {
+                    const WP &a = wp[m], &b = wp[m + 1];
+                    B.quad(a.outB, b.outB, b.outT, a.outT, wingDark);  // outer face
+                    B.quad(a.outT, b.outT, b.inT, a.inT, wingC);         // top
+                    B.quad(a.inT, b.inT, b.inB, a.inB, wingC);           // face toward the road
+                }
+                for (const WP* e : {&wp.front(), &wp.back()}) B.quad(e->inB, e->inT, e->outT, e->outB, wingC);  // ends
+            }
+            const double EL = edge(ss[0], 1), ER = edge(ss[0], 0);
+            const long kn = (long)(i0 + k) + toward;
+            if (kn >= 0 && kn < (long)r.kind.size() && r.kind[kn] == kTunnel) {
+                // Tunnel portal: a headwall across the cutting, from its wing
+                // walls' outer faces, up past the hillside, the tube's opening
+                // (its vault) in it, a reveal around the opening. A country
+                // road's is coursed stone with a voussoir arch and quoins; a
+                // highway's concrete with a projecting ring.
+                const bool country = r.roadClass == kCountry && !r.isRamp;
+                const TunnelShape tsh = tunnelShape(country ? kCountry : kHighway);
+                const double oL = EL + kWallOut + 0.3, oR = ER - kWallOut - 0.3, iL = EL + tsh.side, iR = ER - tsh.side;
+                const double mid = 0.5 * (iL + iR), w = 0.5 * (iL - iR), roof = tsh.roof(w);
+                auto road = [&](double l) { return qa.z - qa.bank * l; };
+                auto open = [&](double l) { return road(l) + tsh.ceiling(l - mid, w); };  // opening's top
+                auto top = [&](double l) {
+                    const V2 p = qa.p + qa.n * l;
+                    const V2 back = p + V2{qa.n.y, -qa.n.x} * (toward * 3.0);  // a little into the hill
+                    return std::max({road(l) + roof + 2.8, T.height(p.x, p.y) + 0.4, T.height(back.x, back.y) + 0.4});  // (over the tube's cover)
+                };
+                const V2 t{qa.n.y, -qa.n.x};
+                auto Q = [&](double l, double z, double th) {
+                    const V2 p = qa.p + qa.n * l + t * (th * toward);
+                    return P3{p.x, p.y, z};
+                };
+                // Solid colours (no texturing yet): the wall's stone, the ring's a shade lighter.
+                const uint32_t stone = col(146, 136, 118), ringStone = col(164, 154, 134);
+                // The block is kHood deep: the terrain grid's last cell before the
+                // face slopes down across the tube's first metres; this hides it.
+                constexpr double kHood = 4.0;
+                // Face (front, then back kHood in): columns across, each from
+                // the ground (or the opening's top) up, in 0.6 m courses.
+                const double colW = country ? 0.9 : 1.2;
+                for (double th : {0.0, kHood}) {
+                    const int nc = std::max(4, (int)std::ceil((oL - oR) / colW));
+                    for (int c = 0; c < nc; ++c) {
+                        const double l0 = lerp(oR, oL, (double)c / nc), l1 = lerp(oR, oL, (double)(c + 1) / nc);
+                        // a column straddling a jamb: split at it
+                        std::vector<double> cuts{l0};
+                        for (double e : {iR, iL}) if (e > l0 + 1e-6 && e < l1 - 1e-6) cuts.push_back(e);
+                        cuts.push_back(l1);
+                        for (size_t q = 0; q + 1 < cuts.size(); ++q) {
+                            const double a = cuts[q], b = cuts[q + 1], mid2 = 0.5 * (a + b);
+                            const bool inOpen = mid2 > iR && mid2 < iL;
+                            const double ba = inOpen ? open(a) : road(a) - 0.5, bb = inOpen ? open(b) : road(b) - 0.5;
+                            const double ta = top(a), tb = top(b);
+                            B.quad(Q(a, ba, th), Q(b, bb, th), Q(b, tb, th), Q(a, ta, th), country ? stone : concrete);
+                        }
+                    }
+                }
+                // Top of the face, and the reveal around the opening (front to back).
+                {
+                    const int nt = 12;
+                    for (int q = 0; q < nt; ++q) {
+                        const double a = lerp(oR, oL, (double)q / nt), b = lerp(oR, oL, (double)(q + 1) / nt);
+                        B.quad(Q(a, top(a), 0), Q(b, top(b), 0), Q(b, top(b), kHood), Q(a, top(a), kHood), country ? stone : concreteDark);
+                    }
+                    for (double e : {oR, oL}) B.quad(Q(e, road(e) - 0.5, 0), Q(e, top(e), 0), Q(e, top(e), kHood), Q(e, road(e) - 0.5, kHood), country ? stone : concrete);
+                    const int na = 24;
+                    for (int q = 0; q < na; ++q) {
+                        const double a = lerp(iR, iL, (double)q / na), b = lerp(iR, iL, (double)(q + 1) / na);
+                        B.quad(Q(a, open(a), 0), Q(b, open(b), 0), Q(b, open(b), 0.8), Q(a, open(a), 0.8), country ? stone : concreteDark);
+                    }
+                    for (double e : {iR, iL}) B.quad(Q(e, road(e) - 0.5, 0), Q(e, road(e) + tsh.wall, 0), Q(e, road(e) + tsh.wall, 0.8), Q(e, road(e) - 0.5, 0.8),
+                                                     country ? stone : concreteDark);
+                }
+                // The ring around the opening, standing proud of the face:
+                // voussoirs (a keystone at the crown) and quoins down the jambs;
+                // a plain concrete band on a highway's.
+                {
+                    const double ring = country ? 0.85 : 0.6, proud = country ? 0.3 : 0.2;
+                    const int nv = country ? 13 : 12;  // (13: the keystone the middle one)
+                    const double cz = tsh.wall, rr = tsh.riseFor(w);
+                    auto arcPt = [&](double ang, double grow) {  // on the vault grown outward by `grow`
+                        return std::pair<double, double>{mid + (w + grow) * std::cos(ang), cz + (rr + grow) * std::sin(ang)};
+                    };
+                    for (int v = 0; v < nv; ++v) {
+                        const bool key = country && v == nv / 2;
+                        const double a0 = M_PI * (1.0 - (double)v / nv), a1 = M_PI * (1.0 - (double)(v + 1) / nv);
+                        const double g = key ? ring + 0.35 : ring, pr = key ? proud + 0.1 : proud;
+                        const uint32_t cv = country ? ringStone : concrete;
+                        const int sub = 2;  // (enough for the curve: 26 / 24 segments round)
+                        for (int q = 0; q < sub; ++q) {
+                            const double b0 = lerp(a0, a1, (double)q / sub), b1 = lerp(a0, a1, (double)(q + 1) / sub);
+                            auto [l0i, z0i] = arcPt(b0, 0.0); auto [l1i, z1i] = arcPt(b1, 0.0);
+                            auto [l0o, z0o] = arcPt(b0, g);   auto [l1o, z1o] = arcPt(b1, g);
+                            const double r0 = road(l0i), r1 = road(l1i), o0 = road(l0o), o1 = road(l1o);
+                            B.quad(Q(l0i, r0 + z0i, -pr), Q(l1i, r1 + z1i, -pr), Q(l1o, o1 + z1o, -pr), Q(l0o, o0 + z0o, -pr), cv);  // front
+                            B.quad(Q(l0o, o0 + z0o, -pr), Q(l1o, o1 + z1o, -pr), Q(l1o, o1 + z1o, 0), Q(l0o, o0 + z0o, 0), cv);      // outer edge
+                            B.quad(Q(l0i, r0 + z0i, -pr), Q(l1i, r1 + z1i, -pr), Q(l1i, r1 + z1i, 0), Q(l0i, r0 + z0i, 0), cv);      // soffit
+                        }
+                        // End faces: the ring's two ends, and the raised keystone's sides
+                        // (between plain segments they'd be hidden).
+                        const bool prevKey = country && v - 1 == nv / 2;
+                        for (double ae : {a0, a1}) {
+                            if (!(ae == a0 ? v == 0 || key || prevKey : v == nv - 1)) continue;
+                            auto [li, zi] = arcPt(ae, 0.0); auto [lo, zo] = arcPt(ae, ae == a0 && prevKey ? ring + 0.35 : g);
+                            B.quad(Q(li, road(li) + zi, -pr), Q(lo, road(lo) + zo, -pr), Q(lo, road(lo) + zo, 0), Q(li, road(li) + zi, 0), cv);
+                        }
+                    }
+                    // jambs: quoins (country) or a band (highway) from the walkway to the springing
+                    const int nq = country ? 3 : 1;
+                    for (int side = 0; side < 2; ++side) {
+                        const double e = side ? iL : iR, sg = side ? 1.0 : -1.0;
+                        for (int q = 0; q < nq; ++q) {
+                            const double z0 = lerp(-0.2, cz, (double)q / nq), z1 = lerp(-0.2, cz, (double)(q + 1) / nq);
+                            const double wq = country ? ((q & 1) ? ring * 0.7 : ring * 1.2) : ring;
+                            const uint32_t cq = country ? ringStone : concrete;
+                            const double ea = e, eb = e + sg * wq;
+                            B.quad(Q(ea, road(ea) + z0, -proud), Q(eb, road(eb) + z0, -proud), Q(eb, road(eb) + z1, -proud), Q(ea, road(ea) + z1, -proud), cq);
+                            B.quad(Q(eb, road(eb) + z0, -proud), Q(eb, road(eb) + z1, -proud), Q(eb, road(eb) + z1, 0), Q(eb, road(eb) + z0, 0), cq);
+                            B.quad(Q(ea, road(ea) + z1, -proud), Q(eb, road(eb) + z1, -proud), Q(eb, road(eb) + z1, 0), Q(ea, road(ea) + z1, 0), country ? ringStone : concrete);
+                        }
+                    }
+                }
+                continue;
+            }
+            // Front wall under the deck end, across the deck.
+            // (One flat quad, its foot well into the ground: under the lowest of it.)
+            {
+                double zb = 1e300;
+                for (double l : {ER, 0.5 * (ER + EL), EL}) {
+                    const V2 p = qa.p + qa.n * l;
+                    zb = std::min(zb, std::min(T.height(p.x, p.y), qa.z - qa.bank * l) - 14.0);
+                }
+                B.quad(P(qa, ER, zb), P(qa, EL, zb), P(qa, EL, qa.z - qa.bank * EL - 0.03), P(qa, ER, qa.z - qa.bank * ER - 0.03),
+                       stoneWings ? wingDark : concreteDark);
+            }
+        }
+    }
+}
+
+// A gore: open pavement between the two lane edges from the tip to its nose,
+// the same asphalt as the lanes, with painted markings only.
+void buildGore(const Gore& g, const Terrain& T, Builder& B) {
+    const Road& host = *g.b;  // the carriageway the ramp branches off
+    const uint32_t asphalt = host.roadClass == kCountry ? col(78, 78, 80) : col(58, 60, 64);
+    const GoreSurface G = goreSurface(g);
+    if (G.a.size() < 2) return;
+    // Faces up: counter-clockwise seen from above.
+    auto up = [&](P3 a, P3 b, P3 c, P3 d, uint32_t cl) {
+        const double ar = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) + (c.x - a.x) * (d.y - a.y) - (c.y - a.y) * (d.x - a.x);
+        if (ar < 0) B.quad(d, c, b, a, cl);
+        else B.quad(a, b, c, d, cl);
+    };
+    const uint32_t fill = std::getenv("RG_DEBUG_GORE") ? col(255, 0, 0) : asphalt;
+    for (size_t k = 0; k + 1 < G.a.size(); ++k) up(G.a[k], G.a[k + 1], G.b[k + 1], G.b[k], fill);
+    paintLines(G.lines, B, col(235, 235, 235), col(230, 190, 50));
+
+    // The nose: between the two shoulders' outer edges where they part, a
+    // gravel slope down from the pavement (away from the tip), and a
+    // guardrail wrapping round it (facing the split) and running back along
+    // both roads' gore-side shoulders: 24 m at least, on while the ground
+    // between them falls away (up to 100 m).
+    const std::vector<GoreStep> st = goreSteps(g, 1.0);
+    if (st.size() < 2) return;
+    const GoreStep& z = st.back();
+    const Road& A = *g.a;
+    auto lN = [](const Road& rd, double s) {
+        const Pose p = rd.align.at(s);
+        return V2{-std::sin(p.heading), std::cos(p.heading)};
+    };
+    const double outA = edgeOut(g.aSide, g.aEdge), outB = edgeOut(g.bSide, g.bEdge);
+    const double dirA = g.aEnd >= g.aTip ? 1.0 : -1.0, dirB = z.sb >= st.front().sb ? 1.0 : -1.0;
+    size_t ia0, ia1, ib0, ib1;
+    drawRange(A, ia0, ia1);
+    drawRange(host, ib0, ib1);
+    // A road's rail point at s: past its gore-side shoulder, on the verge.
+    auto railAt = [&](const Road& rd, int side, int edge, double out, double s) {
+        const double le = edgeLat(rd, side, edge, s), sh = edgeShoulder(rd, side, edge, s);
+        const Pose p = rd.align.at(s);
+        const V2 n = lN(rd, s);
+        const V2 q = p.p + n * (le + out * (sh + 0.35));
+        return RailPt{{q.x, q.y, surfaceZ(rd, s, le + out * sh) - kVergeDrop * 0.35 / kVergeWidth}, n * -out};
+    };
+    auto run = [&](const Road& rd, int side, int edge, double out, double s, double dir, double lo, double hi) {
+        std::vector<RailPt> pts;
+        for (double d = 0; d <= 100.0; d += 1.0) {
+            const double sv = s + dir * d;
+            if (sv < lo || sv > hi) break;
+            RailPt q = railAt(rd, side, edge, out, sv);
+            pts.push_back(q);
+            const V2 o = V2{q.p.x, q.p.y} - q.face * 3.0;  // (3 m further out: the ground between)
+            if (d >= 24.0 && q.p.z - T.height(o.x, o.y) < 1.5) break;
+        }
+        return pts;
+    };
+    std::vector<RailPt> ra = run(A, g.aSide, g.aEdge, outA, z.sa, dirA, ia0 * A.step, ia1 * A.step);
+    std::vector<RailPt> rb = run(host, g.bSide, g.bEdge, outB, z.sb, dirB, ib0 * host.step, ib1 * host.step);
+    if (ra.empty() || rb.empty()) return;
+    // The slope behind the nose (its edge from shoulder to shoulder).
+    const V2 pa{ra[0].p.x, ra[0].p.y}, pb{rb[0].p.x, rb[0].p.y};
+    const V2 mid = (pa + pb) * 0.5, tipP{st.front().ax, st.front().ay};
+    V2 away = mid - tipP;
+    away = away * (1.0 / std::max(1e-9, std::hypot(away.x, away.y)));
+    {
+        const P3 ea{pa.x - ra[0].face.x * 0.35, pa.y - ra[0].face.y * 0.35, ra[0].p.z + 0.17},
+            eb{pb.x - rb[0].face.x * 0.35, pb.y - rb[0].face.y * 0.35, rb[0].p.z + 0.17};
+        up(ea, eb, {eb.x + away.x * 2.0, eb.y + away.y * 2.0, eb.z - 1.6}, {ea.x + away.x * 2.0, ea.y + away.y * 2.0, ea.z - 1.6},
+           col(128, 120, 104));
+    }
+    // One rail: back along a to the nose, round it, out along b.
+    std::vector<RailPt> all(ra.rbegin(), ra.rend());
+    const double rad = 0.5 * std::hypot(pb.x - pa.x, pb.y - pa.y);
+    const V2 ua = (pa - mid) * (1.0 / std::max(1e-9, rad));
+    const double za = ra[0].p.z, zb = rb[0].p.z;
+    for (int k = 1; k < 8; ++k) {  // (a half circle bulging toward the tip)
+        const double t = k / 8.0, ang = 3.14159265358979 * t;
+        const V2 d = ua * std::cos(ang) - away * std::sin(ang);
+        all.push_back({{mid.x + d.x * rad, mid.y + d.y * rad, za + (zb - za) * t}, d});
+    }
+    all.insert(all.end(), rb.begin(), rb.end());
+    buildGuardrail(B, all, true, true);
+}
+
+void buildRoad(const Road& r, const Terrain& T, Builder& B, const Claims& claims, const Stamp& st, const std::vector<Gore>& gores, int lod) {
+    if (r.pts.size() < 2) return;
+    const std::vector<GoreSpan> spans = goreSpans(r, gores);
+    const auto ranges = drawnRanges(r, claims);
+    for (auto [s0, s1] : ranges) {
+        buildRoadRange(r, T, B, s0, s1, spans, lod);
+        buildAbutments(r, T, B, s0, s1, st);
+    }
+    for (const Gore& g : gores)
+        if (g.a == &r) buildGore(g, T, B);
+}
+
+// A junction surface: the outline triangulated, every triangle subdivided
+// alike (so shared edges match) so the surface can follow the legs' grades
+// and banking; then shoulders, edge lines and markings on top.
+void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T, Builder& B) {
+    const std::vector<V2>& ol = ix.outline;
+    if (ol.size() < 3) return;
+    int top = kCountry;
+    for (const IxLegGeom& g : ix.legs) top = std::max(top, g.roadClass);
+    static const bool dbg = std::getenv("RG_DEBUG_PADS") != nullptr;  // debugging: pads blue, bands red
+    // (A dirt T: the track's colour, no lines.)
+    const uint32_t asphalt = dbg ? col(40, 60, 200) : ix.dirt ? col(142, 126, 96) : top == kCountry ? col(78, 78, 80) : col(58, 60, 64),
+                   shoulder = dbg ? col(220, 40, 40) : ix.dirt ? col(118, 120, 78) : col(112, 112, 108), white = col(235, 235, 235), yellow = col(230, 190, 50),
+                   grass = col(96, 124, 70), concrete = col(176, 176, 170);
+    auto Z = [&](V2 p) { return padHeight(st, p); };
+    auto P = [&](V2 p, double dz) { return P3{p.x, p.y, Z(p) + dz}; };
+
+    // Asphalt inside the lane edges; the shoulder bands fill the rest, so
+    // no two surfaces overlap.
+    const std::vector<V2> poly = pavement(ix);
+    // Pavement colour: the top road's, blending into a different-coloured
+    // leg's own over the first 8 m in from its mouth (no hard seam).
+    auto roadCol = [&](int cls) { return dbg ? asphalt : cls == kCountry ? col(78, 78, 80) : col(58, 60, 64); };
+    auto C = [&](V2 p) {
+        if (ix.dirt) return asphalt;
+        double best = 0;
+        uint32_t lc = asphalt;
+        for (const IxLegGeom& g : ix.legs) {
+            if (roadCol(g.roadClass) == asphalt) continue;
+            const double t = std::clamp(distToSegment(p, g.at(g.edgeL), g.at(g.edgeR)) / 8.0, 0.0, 1.0);
+            const double f = 1.0 - t * t * (3 - 2 * t);
+            if (f > best) { best = f; lc = roadCol(g.roadClass); }
+        }
+        if (best <= 0) return asphalt;
+        auto ch = [&](int sh) { return (int)std::lround(lerp((double)((asphalt >> sh) & 255), (double)((lc >> sh) & 255), best)); };
+        return col(ch(0), ch(8), ch(16));
+    };
+    const auto tris = earClip(poly);
+    double longest = 0;
+    for (const auto& t : tris)
+        for (int e = 0; e < 3; ++e) longest = std::max(longest, dist(poly[t[e]], poly[t[(e + 1) % 3]]));
+    const int N = std::clamp((int)std::ceil(longest / 4.0), 1, 10);
+    for (const auto& t : tris) {
+        const V2 a = poly[t[0]], b = poly[t[1]], c = poly[t[2]];
+        auto at = [&](int i, int j) { return a + (b - a) * ((double)i / N) + (c - b) * ((double)j / N); };  // 0 <= j <= i <= N
+        auto vx = [&](V2 p) { B.vert(P(p, 0), C(p)); };
+        for (int i = 0; i < N; ++i)
+            for (int j = 0; j <= i; ++j) {
+                vx(at(i, j)), vx(at(i + 1, j)), vx(at(i + 1, j + 1));
+                if (j < i) vx(at(i, j)), vx(at(i + 1, j + 1)), vx(at(i, j + 1));
+            }
+    }
+    // A line of width w along a polyline.
+    auto polyLine = [&](const std::vector<V2>& p, double w, double dz, uint32_t c) {
+        if (ix.dirt) return;  // (no paint on a dirt T)
+        for (size_t k = 0; k + 1 < p.size(); ++k) {
+            const V2 d = normalize(p[k + 1] - p[k]), n{-d.y * w * 0.5, d.x * w * 0.5};
+            B.quad(P(p[k] - n, dz), P(p[k + 1] - n, dz), P(p[k + 1] + n, dz), P(p[k] + n, dz), c);
+        }
+    };
+    for (const IxEdge& e : ix.edges) {
+        for (size_t k = 0; k + 1 < e.outer.size(); ++k)
+            B.quad(P(e.outer[k], 0), P(e.outer[k + 1], 0), P(e.lane[k + 1], 0), P(e.lane[k], 0), shoulder);
+        polyLine(e.line, 0.15, 0.03, white);
+        // Gravel verge outward from the paved edge (the edge runs with the
+        // pavement on its left).
+        const size_t n = e.outer.size();
+        std::vector<V2> vo(n);
+        for (size_t k = 0; k < n; ++k) {
+            const V2 a = e.outer[k > 0 ? k - 1 : 0], b = e.outer[std::min(n - 1, k + 1)], d = normalize(b - a);
+            vo[k] = e.outer[k] + V2{d.y, -d.x} * kVergeWidth;
+        }
+        for (size_t k = 0; k + 1 < n; ++k)
+            B.quad(P(e.outer[k], 0), P(vo[k], -kVergeDrop), P(vo[k + 1], -kVergeDrop), P(e.outer[k + 1], 0), col(128, 120, 104));
+    }
+    if (ix.through.size() >= 2) {
+        if (ix.throughDouble) {
+            std::vector<V2> l(ix.through.size()), r(ix.through.size());
+            for (size_t k = 0; k < ix.through.size(); ++k) {
+                const V2 d = normalize(ix.through[std::min(k + 1, ix.through.size() - 1)] - ix.through[k > 0 ? k - 1 : 0]);
+                l[k] = ix.through[k] + V2{-d.y, d.x} * 0.12;
+                r[k] = ix.through[k] - V2{-d.y, d.x} * 0.12;
+            }
+            polyLine(l, 0.12, 0.03, yellow);
+            polyLine(r, 0.12, 0.03, yellow);
+        } else {  // dashed: 3 on, 9 off
+            double acc = 0;
+            for (size_t k = 0; k + 1 < ix.through.size(); ++k) {
+                const V2 a = ix.through[k], b = ix.through[k + 1];
+                const double L = dist(a, b);
+                for (double u = 0; u < L; u += 0.5) {
+                    const double ph = std::fmod(acc + u, 12.0);
+                    if (ph < 3.0) polyLine({lerp(a, b, u / L), lerp(a, b, std::min(1.0, (u + 0.5) / L))}, 0.15, 0.03, yellow);
+                }
+                acc += L;
+            }
+        }
+    }
+    for (const auto& ln : ix.throughLanes) {  // dashed lane lines, 3 on 9 off
+        double acc = 0;
+        for (size_t k = 0; k + 1 < ln.size(); ++k) {
+            const double L = dist(ln[k], ln[k + 1]);
+            for (double u = 0; u < L; u += 0.5)
+                if (std::fmod(acc + u, 12.0) < 3.0) polyLine({lerp(ln[k], ln[k + 1], u / L), lerp(ln[k], ln[k + 1], std::min(1.0, (u + 0.5) / L))}, 0.15, 0.03, white);
+            acc += L;
+        }
+    }
+    for (const IxLegGeom& g : ix.legs) {  // stop lines (give-way at a roundabout) across the inbound lanes
+        const bool ring = ix.family == kIxRoundabout;
+        if (ring ? g.oneWay == 2 : !g.stop) continue;
+        const double l0 = g.oneWay == 1 ? g.laneR + 0.3 : g.inner + 0.2, l1 = g.laneL - 0.3;
+        if (l1 <= l0) continue;
+        const double back = giveWayBack(ix, g);
+        const V2 a = g.at(l0) - g.dir * back, b = g.at(l1) - g.dir * back;
+        if (!ring) {
+            polyLine({a, b}, 0.45, 0.035, white);
+            continue;
+        }
+        const double L = dist(a, b);  // dashed: 0.6 on, 0.4 off
+        for (double u = 0; u < L; u += 1.0) polyLine({lerp(a, b, u / L), lerp(a, b, std::min(1.0, (u + 0.6) / L))}, 0.3, 0.035, white);
+    }
+    // Bridge legs: the abutment under the deck's end at the mouth, and wing
+    // walls along the pad's edge near it (where the ground is walled off).
+    {
+        const uint32_t cDark = col(150, 150, 145);
+        double area = 0;
+        for (size_t k = 0; k < ol.size(); ++k) area += cross(ol[k], ol[(k + 1) % ol.size()]);
+        const double og = area > 0 ? 1.0 : -1.0;  // outward = right of travel when counter-clockwise
+        auto natAt = [&](V2 p) { return T.height(p.x, p.y); };
+        for (const PadLeg& L : st.legs) {
+            if (!L.bridge) continue;
+            const V2 ab = normalize(L.eb - L.ea), off = L.dir * 0.3;
+            const V2 a0 = L.ea - ab * 0.3 + off, a1 = L.eb + ab * 0.3 + off;
+            const int ns = 6;
+            for (int m = 0; m < ns; ++m) {
+                const V2 p0 = lerp(a0, a1, (double)m / ns), p1 = lerp(a0, a1, (double)(m + 1) / ns);
+                const double t0 = Z(p0 - off) - 0.03, t1 = Z(p1 - off) - 0.03;
+                B.quad({p0.x, p0.y, std::min(natAt(p0), t0) - 14.0}, {p1.x, p1.y, std::min(natAt(p1), t1) - 14.0}, {p1.x, p1.y, t1},
+                       {p0.x, p0.y, t0}, cDark);
+            }
+        }
+        for (size_t k = 0; k < ol.size(); ++k) {
+            const V2 a = ol[k], b = ol[(k + 1) % ol.size()];
+            if (k < ix.painted.size() && !ix.painted[k]) continue;  // a mouth
+            const double wa = padWall(st, a), wb = padWall(st, b);
+            if (std::max(wa, wb) <= 0.002) continue;
+            const V2 d = normalize(b - a), no = V2{d.y, -d.x} * og;
+            auto face = [&](V2 p, double l) { return p + no * l; };
+            const double ta = Z(a) + 0.9, tb = Z(b) + 0.9;
+            const double ba = std::min(natAt(face(a, 0.3)), Z(a)) - 14.0, bb = std::min(natAt(face(b, 0.3)), Z(b)) - 14.0;
+            const V2 oa = face(a, 0.3), ob = face(b, 0.3), ia = face(a, -0.4), ib = face(b, -0.4);
+            B.quad({oa.x, oa.y, ba}, {ob.x, ob.y, bb}, {ob.x, ob.y, tb}, {oa.x, oa.y, ta}, cDark);                       // outer face
+            B.quad({oa.x, oa.y, ta}, {ob.x, ob.y, tb}, {ib.x, ib.y, tb}, {ia.x, ia.y, ta}, concrete);                    // top
+            B.quad({ia.x, ia.y, ta}, {ib.x, ib.y, tb}, {ib.x, ib.y, Z(b) - 0.05}, {ia.x, ia.y, Z(a) - 0.05}, concrete);  // inner face
+        }
+    }
+    auto island = [&](const std::vector<V2>& poly, double h, uint32_t topc) {
+        if (poly.size() < 3) return;
+        V2 m{0, 0};
+        for (V2 p : poly) m += p;
+        m = m * (1.0 / poly.size());
+        for (size_t k = 0; k < poly.size(); ++k) {
+            const V2 a = poly[k], b = poly[(k + 1) % poly.size()];
+            B.tri(P(m, h), P(a, h), P(b, h), topc);
+            B.quad(P(a, 0.01), P(b, 0.01), P(b, h), P(a, h), concrete);
+        }
+    };
+    for (const auto& sp : ix.splitters) island(sp, 0.15, concrete);
+    for (const auto& nz : ix.noses) island(nz, 0.15, concrete);
+    if (ix.family == kIxRoundabout && ix.ringRadius > 0) {  // roundabout island: grass inside a kerb, a little domed
+        const double rI = ix.ringRadius - ix.ringWidth;
+        const V2 o = ix.pos;
+        for (int k = 0; k < 128; ++k) {
+            const double a0 = 2 * M_PI * k / 128, a1 = 2 * M_PI * (k + 1) / 128;
+            const V2 p0 = o + V2{std::cos(a0), std::sin(a0)} * rI, p1 = o + V2{std::cos(a1), std::sin(a1)} * rI;
+            const V2 q0 = o + (p0 - o) * 0.5, q1 = o + (p1 - o) * 0.5;
+            B.quad(P(p0, 0.01), P(p1, 0.01), P(p1, 0.18), P(p0, 0.18), concrete);
+            B.quad(P(p0, 0.18), P(p1, 0.18), P(q1, 0.25), P(q0, 0.25), grass);
+            B.tri(P(q0, 0.25), P(q1, 0.25), P(o, 0.3), grass);
+        }
+    }
+}
+
+const Road* lookupRoad(const EdgeKey& k, const void* ctx) {
+    const auto& m = *(const std::unordered_map<EdgeKey, const Road*, EdgeKeyHash>*)ctx;
+    auto it = m.find(k);
+    return it == m.end() ? nullptr : it->second;
+}
+
+uint64_t signature(const Road& r) {
+    uint64_t h = hashCombine(r.pts.size(), r.finalized);
+    h = hashCombine(h, r.xs.hash());
+    uint32_t cs, ce;
+    std::memcpy(&cs, &r.cutStart, 4);
+    std::memcpy(&ce, &r.cutEnd, 4);
+    h = hashCombine(h, ((uint64_t)cs << 32) | ce);
+    uint64_t bridges = 0;
+    for (uint8_t k : r.kind) bridges += k == kBridge;
+    h = hashCombine(h, bridges);
+    for (const Road::Under& u : r.under) {  // (what passes under its bridges shapes them)
+        int64_t q[3] = {std::llround(u.s0 * 10), std::llround(u.s1 * 10), std::llround(u.z * 10)};
+        for (int64_t v : q) h = hashCombine(h, (uint64_t)v);
+    }
+    if (!r.roadZ.empty()) {
+        float z[3] = {r.roadZ.front(), r.roadZ[r.roadZ.size() / 2], r.roadZ.back()};
+        uint64_t zz = 0;
+        for (float f : z) {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            zz = hashCombine(zz, u);
+        }
+        h = hashCombine(h, zz);
+    }
+    return h;
+}
+
+}  // namespace
+
+size_t View3D::TileKeyHash::operator()(const TileKey& k) const {
+    return hashCombine(hashCombine((uint64_t)k.level, (uint64_t)k.x), (uint64_t)k.y);
+}
+
+double View3D::nodeSize(int level) const { return kLeafSize * std::ldexp(1.0, level); }
+
+void View3D::markStale(const Box& b) {
+    auto touches = [&](const TileKey& k) {
+        const double S = nodeSize(k.level);
+        const Box tb{{k.x * S, k.y * S}, {(k.x + 1) * S, (k.y + 1) * S}};
+        return tb.expanded(kBorder * S / kGrid).overlaps(b);  // (its border samples too)
+    };
+    for (auto& [k, t] : tiles_)
+        if (touches(k)) t.stale = true;
+    for (auto& [k, dirty] : requested_)
+        if (touches(k)) dirty = true;
+    markTreesStale(b);
+}
+
+void View3D::markTreesStale(const Box& b) {
+    const Box bb = b.expanded(20.0);  // (a cell's clearance border)
+    const int64_t x0 = (int64_t)std::floor(bb.lo.x / kTreeCell), x1 = (int64_t)std::floor(bb.hi.x / kTreeCell);
+    const int64_t y0 = (int64_t)std::floor(bb.lo.y / kTreeCell), y1 = (int64_t)std::floor(bb.hi.y / kTreeCell);
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) > 4096) {  // (huge: check every cell instead)
+        for (auto& [k, c] : treeCells_) c.stale = true;
+        for (auto& [k, d] : treeRequested_) d = true;
+        return;
+    }
+    for (int64_t y = y0; y <= y1; ++y)
+        for (int64_t x = x0; x <= x1; ++x) {
+            const uint64_t k = treeKey(x, y);
+            if (auto it = treeCells_.find(k); it != treeCells_.end()) it->second.stale = true;
+            if (auto it = treeRequested_.find(k); it != treeRequested_.end()) it->second = true;
+        }
+}
+
+void View3D::setStamp(uint64_t key, std::shared_ptr<Stamp> st) {
+    // Tiles under it are redone (they stay on screen until then).
+    st->serial = ++stampSerial_;
+    if (auto it = stamps_.find(key); it != stamps_.end()) markStale(it->second->box);
+    markStale(st->box);
+    stamps_[key] = std::move(st);
+    stampsDirty_ = true;
+}
+
+// Regroup junctions / interchanges into grading sites; solve the new ones.
+void View3D::replanSites() {
+    stampsDirty_ = false;
+    lastPlan_ = frame_;
+    std::vector<std::shared_ptr<const Stamp>> all;
+    all.reserve(stamps_.size());
+    for (auto& [k, sp] : stamps_) all.push_back(sp);
+    std::vector<SitePlan> plans = planSites(all, earthworks);
+    std::unordered_map<uint64_t, SiteState> next;
+    for (SitePlan& p : plans) {
+        if (auto it = sites_.find(p.sig); it != sites_.end()) {
+            next[p.sig] = it->second;
+            continue;
+        }
+        next[p.sig] = {p.box, nullptr};
+        ++sitesInflight_;
+        workers_->submit([this, plan = std::move(p), T = *T_, ew = earthworks] {
+            auto site = solveSite(plan, T, ew);
+            std::lock_guard lk(mx_);
+            sitesDone_.push_back({plan.sig, std::move(site)});
+        });
+    }
+    for (auto& [k, st] : sites_)
+        if (!next.count(k) && st.site) markStale(st.box);
+    sites_ = std::move(next);
+}
+
+// The grass ground texture's diffuse and normal maps, mipmapped, and a
+// wrapping trilinear sampler for them. False if a file is missing (then
+// 1 x 1 stand-ins, so the terrain shader always has its textures bound).
+bool View3D::loadGroundTextures() {
+    const std::string dir = std::string(RG_ASSET_DIR) + "/textures/grass/";
+    Image diff, nrm;
+    // The maps by role, whatever the files are called: the first file whose
+    // name has one of the keys (case ignored), preferring earlier keys. A
+    // normal map as a PNG before an EXR: EXRs are often DWAA compressed,
+    // which tinyexr can't read (ffmpeg -i x.exr -pix_fmt rgb48be x.png).
+    std::vector<std::string> files;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+        if (e.is_regular_file()) files.push_back(e.path().filename().string());
+    std::sort(files.begin(), files.end());
+    auto lower = [](std::string t) {
+        for (char& ch : t) ch = (char)std::tolower((unsigned char)ch);
+        return t;
+    };
+    auto find = [&](std::initializer_list<const char*> keys, std::initializer_list<const char*> exts) {
+        for (const char* k : keys)
+            for (const char* x : exts)
+                for (const std::string& f : files) {
+                    const std::string l = lower(f);
+                    if (l.find(k) != std::string::npos && l.size() > std::strlen(x) && l.compare(l.size() - std::strlen(x), std::strlen(x), x) == 0 &&
+                        l.find("normaldx") == std::string::npos && l.find("_dx") == std::string::npos)
+                        return dir + f;
+                }
+        return std::string();
+    };
+    const std::string diffFile = find({"basecolor", "base_color", "albedo", "diff", "color", "col"}, {".jpg", ".jpeg", ".png", ".exr"});
+    const std::string nrmFile = find({"normal", "nor_gl", "nrm", "nor"}, {".png", ".jpg", ".jpeg", ".exr"});
+    std::printf("ground texture: %s, %s\n", diffFile.empty() ? "(no colour map)" : diffFile.c_str() + dir.size(),
+                nrmFile.empty() ? "(no normal map)" : nrmFile.c_str() + dir.size());
+    const bool ok = !diffFile.empty() && !nrmFile.empty() && loadImage(diffFile, diff) && loadImage(nrmFile, nrm);
+    if (!ok) {
+        diff = Image{1, 1, 4, {0.5f, 0.5f, 0.5f, 1.0f}};
+        nrm = Image{1, 1, 4, {0.5f, 0.5f, 1.0f, 1.0f}};
+    }
+    double sum[3] = {0, 0, 0};
+    for (size_t i = 0; i < diff.px.size(); i += diff.channels)
+        for (int k = 0; k < 3; ++k) sum[k] += diff.px[i + std::min(k, diff.channels - 1)];
+    for (int k = 0; k < 3; ++k) grassMean_[k] = (float)(sum[k] / ((double)diff.w * diff.h));
+    auto make = [&](const Image& img, MapKind kind) {
+        const uint32_t w = (uint32_t)img.w, h = (uint32_t)img.h;
+        SDL_GPUTexture* t = gpu_->texture(w, h, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, SDL_GPU_SAMPLECOUNT_1,
+                                          mipLevels(std::max(w, h)));
+        if (t) uploadMipmapped(*gpu_, t, w, h, 0, img, kind);
+        return t;
+    };
+    grassDiff_ = make(diff, MapKind::Color);
+    grassNrm_ = make(nrm, MapKind::Normal);
+    SDL_GPUSamplerCreateInfo si{};
+    si.min_filter = si.mag_filter = SDL_GPU_FILTER_LINEAR;
+    si.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    si.address_mode_u = si.address_mode_v = si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    si.max_lod = 16.0f;
+    repeatPlain_ = SDL_CreateGPUSampler(gpu_->device(), &si);
+    si.enable_anisotropy = true;
+    si.max_anisotropy = 4.0f;
+    repeat_ = SDL_CreateGPUSampler(gpu_->device(), &si);
+    return ok && grassDiff_ && grassNrm_ && repeat_ && repeatPlain_;
+}
+
+bool View3D::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount samples) {
+    gpu_ = &gpu;
+    terrainPipe_ = pipeline(gpu, "terrain.vert", "terrain.frag", 8, {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0}}, colorFormat, samples);
+    terrainFastPipe_ = pipeline(gpu, "terrain.vert", "terrain.frag:NO_PORTALS", 8, {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0}},
+                                colorFormat, samples);
+    terrainWirePipe_ = pipeline(gpu, "terrain.vert", "terrain.frag", 8, {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0}}, colorFormat,
+                                samples, true);
+    waterPipe_ = pipeline(gpu, "water.vert", "water.frag", 8, {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0}}, colorFormat, samples,
+                          false, true);
+    waterWirePipe_ = pipeline(gpu, "water.vert", "water.frag", 8, {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0}}, colorFormat,
+                              samples, true, true);
+    roadPipe_ = pipeline(gpu, "road.vert", "road.frag", 16,
+                         {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12}}, colorFormat,
+                         samples);
+    roadWirePipe_ = pipeline(gpu, "road.vert", "road.frag", 16,
+                             {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12}}, colorFormat,
+                             samples, true);
+    if (!terrainPipe_ || !roadPipe_ || !waterPipe_) return false;
+    grass.init(gpu, colorFormat, samples, kLayers, grassKind());  // (without it: no grass)
+    flowers.init(gpu, colorFormat, samples, kLayers, flowerKind(), &grass);
+    trees.init(gpu, colorFormat, samples);  // (without them: no trees)
+    for (int s = trees.slots() - 1; s >= 0; --s) treeFreeSlots_.push_back(s);
+    if (!loadGroundTextures()) groundTexture = false;
+    grass.setGroundMean(grassMean_);
+    SDL_GPUSamplerCreateInfo sc{};
+    sc.min_filter = sc.mag_filter = SDL_GPU_FILTER_NEAREST;
+    sc.address_mode_u = sc.address_mode_v = sc.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    nearest_ = SDL_CreateGPUSampler(gpu.device(), &sc);
+    heights_ = gpu.texture(kTileRes, kTileRes, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER, kLayers);
+    canopy_ = gpu.texture(kTileRes, kTileRes, SDL_GPU_TEXTUREFORMAT_R8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, kLayers);
+    cover_ = gpu.texture(kCoverRes, kCoverRes, SDL_GPU_TEXTUREFORMAT_R8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, kLayers);
+    slope_ = gpu.texture(kTileRes, kTileRes, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER, kLayers);
+    {
+        SDL_GPUSamplerCreateInfo si{};
+        si.min_filter = si.mag_filter = SDL_GPU_FILTER_LINEAR;
+        si.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        si.address_mode_u = si.address_mode_v = si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        clampLinear_ = SDL_CreateGPUSampler(gpu.device(), &si);
+    }
+    for (int l = kLayers - 1; l >= 0; --l) freeLayers_.push_back(l);
+
+    // Grid meshes: a whole node (32x32 cells) and a quadrant (16x16).
+    auto grid = [&](int cells, SDL_GPUBuffer*& vb, SDL_GPUBuffer*& ib, uint32_t& count) {
+        std::vector<float> v;
+        for (int y = 0; y <= cells; ++y)
+            for (int x = 0; x <= cells; ++x) { v.push_back((float)x); v.push_back((float)y); }
+        std::vector<uint16_t> idx;
+        for (int y = 0; y < cells; ++y)
+            for (int x = 0; x < cells; ++x) {
+                const uint16_t a = (uint16_t)(y * (cells + 1) + x), b = a + 1, c = a + (cells + 1), d = c + 1;
+                idx.insert(idx.end(), {a, b, d, a, d, c});
+            }
+        vb = gpu.buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)(v.size() * 4));
+        ib = gpu.buffer(SDL_GPU_BUFFERUSAGE_INDEX, (uint32_t)(idx.size() * 2));
+        gpu.uploadBuffer(vb, v.data(), (uint32_t)(v.size() * 4));
+        gpu.uploadBuffer(ib, idx.data(), (uint32_t)(idx.size() * 2));
+        count = (uint32_t)idx.size();
+    };
+    grid(kGrid, halfVB_, halfIB_, halfIndices_);
+    grid(kGrid / 2, quarterVB_, quarterIB_, quarterIndices_);
+    grid(kWaterMesh, waterVB_, waterIB_, waterIndices_);
+    grid(kWaterMesh / 2, waterHalfVB_, waterHalfIB_, waterHalfIndices_);
+    return heights_ && nearest_;
+}
+
+void View3D::shutdown() {
+    if (!gpu_) return;
+    SDL_GPUDevice* d = gpu_->device();
+    reset();
+    flowers.shutdown();
+    trees.shutdown();
+    grass.shutdown();
+    for (SDL_GPUBuffer* b : {halfVB_, halfIB_, quarterVB_, quarterIB_, waterVB_, waterIB_, waterHalfVB_, waterHalfIB_})
+        if (b) SDL_ReleaseGPUBuffer(d, b);
+    if (heights_) SDL_ReleaseGPUTexture(d, heights_);
+    if (canopy_) SDL_ReleaseGPUTexture(d, canopy_);
+    canopy_ = nullptr;
+    if (cover_) SDL_ReleaseGPUTexture(d, cover_);
+    if (slope_) SDL_ReleaseGPUTexture(d, slope_);
+    slope_ = nullptr;
+    cover_ = nullptr;
+    if (clampLinear_) SDL_ReleaseGPUSampler(d, clampLinear_);
+    clampLinear_ = nullptr;
+    for (SDL_GPUTexture* t : {grassDiff_, grassNrm_})
+        if (t) SDL_ReleaseGPUTexture(d, t);
+    if (repeat_) SDL_ReleaseGPUSampler(d, repeat_);
+    if (repeatPlain_) SDL_ReleaseGPUSampler(d, repeatPlain_);
+    if (nearest_) SDL_ReleaseGPUSampler(d, nearest_);
+    if (terrainPipe_) SDL_ReleaseGPUGraphicsPipeline(d, terrainPipe_);
+    if (terrainFastPipe_) SDL_ReleaseGPUGraphicsPipeline(d, terrainFastPipe_);
+    if (terrainWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, terrainWirePipe_);
+    if (roadPipe_) SDL_ReleaseGPUGraphicsPipeline(d, roadPipe_);
+    if (roadWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, roadWirePipe_);
+    if (waterPipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterPipe_);
+    if (waterWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterWirePipe_);
+}
+
+uint64_t View3D::roadSig(const Road& r) {
+    // Fingerprint: everything that changes when a road is rerouted,
+    // finalized, cut, re-profiled or gets lanes added (counts, not widths).
+    uint64_t fp = hashCombine(r.pts.size(), r.finalized);
+    if (!r.pts.empty()) {
+        for (const V2& p : {r.pts.front(), r.pts.back()}) {
+            uint64_t u[2];
+            std::memcpy(u, &p, sizeof(u));
+            fp = hashCombine(hashCombine(fp, u[0]), u[1]);
+        }
+    }
+    uint32_t c[2];
+    std::memcpy(&c[0], &r.cutStart, 4), std::memcpy(&c[1], &r.cutEnd, 4);
+    fp = hashCombine(fp, ((uint64_t)c[0] << 32) | c[1]);
+    fp = hashCombine(fp, r.under.size());
+    if (!r.roadZ.empty())
+        for (float z : {r.roadZ.front(), r.roadZ[r.roadZ.size() / 2], r.roadZ.back()}) {
+            uint32_t u;
+            std::memcpy(&u, &z, 4);
+            fp = hashCombine(fp, u);
+        }
+    for (const auto& L : r.xs.side) {
+        fp = hashCombine(fp, L.size());
+        for (const Lane& l : L) fp = hashCombine(fp, ((uint64_t)l.kind << 32) | l.keys.size());
+    }
+    SigCache& c_ = sigs_[&r];
+    const bool due = (frame_ + ((uintptr_t)&r >> 4)) % 32 == 0 && c_.checked != frame_;
+    if (c_.used == 0 || c_.fp != fp || due) c_.fp = fp, c_.sig = signature(r), c_.checked = frame_;
+    c_.used = frame_ ? frame_ : 1;
+    return c_.sig;
+}
+
+void View3D::reset(bool terrain) {
+    if (!gpu_) return;
+    if (terrain) {
+        ++gen_;
+        tiles_.clear();
+        requested_.clear();
+        freeLayers_.clear();
+        for (int l = kLayers - 1; l >= 0; --l) freeLayers_.push_back(l);
+        treeCells_.clear();
+        treeNat_.clear();
+        treeRequested_.clear();
+        treeFreeSlots_.clear();
+        for (int s = trees.slots() - 1; s >= 0; --s) treeFreeSlots_.push_back(s);
+    }
+    for (auto& [k, m] : meshes_)
+        gpu_->releaseBuffer(m.vb);
+    meshes_.clear();
+    if (!stamps_.empty() || !sites_.empty()) {
+        stamps_.clear();
+        sites_.clear();
+        for (auto& [k, t] : tiles_) t.stale = true;
+        for (auto& [k, c] : treeCells_) c.stale = true;
+        for (auto& [k, d] : treeRequested_) d = true;
+    }
+    stampsDirty_ = false;
+    ++stampGen_;
+    stampJobs_.clear();
+    roadLods_.clear();
+    stampsInflight_ = 0;
+}
+
+const View3D::Tile* View3D::tile(int level, int64_t x, int64_t y) {
+    const TileKey k{level, x, y};
+    if (auto it = tiles_.find(k); it != tiles_.end()) {
+        it->second.lastUsed = frame_;
+        if (it->second.stale && !requested_.count(k)) {
+            requested_[k] = false;
+            want_.push_back(k);
+        }
+        return &it->second;
+    }
+    if (!requested_.count(k)) {
+        requested_[k] = false;
+        want_.push_back(k);
+    }
+    return nullptr;
+}
+
+bool View3D::selectNode(int level, int64_t x, int64_t y, const double planes[6][4]) {
+    const double S = nodeSize(level);
+    const double x0 = x * S - cam.xy.x, y0 = y * S - cam.xy.y;
+    const Tile* t = tile(level, x, y);
+    const double z0 = (t ? t->zmin : -100.0) - cam.z, z1 = (t ? t->zmax : 3000.0) - cam.z;
+    const double R = level == kTopLevel ? std::min(range(level), viewDistance) : range(level);
+    if (boxDist2(x0, y0, z0, x0 + S, y0 + S, z1) > R * R) return false;
+    if (!t) return true;  // still loading: leave a hole rather than guess
+    if (!boxVisible((const double(*)[4])planes, x0, y0, z0, x0 + S, y0 + S, z1)) return true;
+    const double Rc = level > 0 ? range(level - 1) : 0;
+    if (level == 0 || boxDist2(x0, y0, z0, x0 + S, y0 + S, z1) > Rc * Rc) {
+        nodes_.push_back({{level, x, y}, t->layer, x * S, y * S, S, level, -1, t->wet});
+        return true;
+    }
+    // Finer detail only once all four children's heights are here.
+    bool ready = true;
+    for (int q = 0; q < 4; ++q) ready &= tile(level - 1, 2 * x + (q & 1), 2 * y + (q >> 1)) != nullptr;
+    if (!ready) {
+        nodes_.push_back({{level, x, y}, t->layer, x * S, y * S, S, level, -1, t->wet});
+        return true;
+    }
+    for (int q = 0; q < 4; ++q)
+        if (!selectNode(level - 1, 2 * x + (q & 1), 2 * y + (q >> 1), planes))
+            nodes_.push_back({{level, x, y}, t->layer, x * S, y * S, S, level, q, t->wet});
+    return true;
+}
+
+void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double aspect, const std::vector<RoadRef>& roads,
+                    const std::vector<Intersection>& intersections) {
+    T_ = &T;
+    workers_ = &workers;
+    frame_ = frame;
+
+    // Camera: view (rotation only; everything is camera-relative) and an
+    // infinite reversed-Z projection.
+    const double cp = std::cos(cam.pitch), sp = std::sin(cam.pitch), cy = std::cos(cam.yaw), sy = std::sin(cam.yaw);
+    const double f[3] = {cp * cy, cp * sy, sp};
+    double r[3] = {f[1], -f[0], 0};  // forward x up
+    const double rl = std::sqrt(r[0] * r[0] + r[1] * r[1]);
+    r[0] /= rl;
+    r[1] /= rl;
+    const double u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+    const double near = 0.5, fy = 1.0 / std::tan(cam.fovY * 0.5), fx = fy / aspect;
+    // Row-major view-projection: rows of P * V.
+    double M[4][4] = {
+        {fx * r[0], fx * r[1], fx * r[2], 0},
+        {fy * u[0], fy * u[1], fy * u[2], 0},
+        {0, 0, 0, near},
+        {f[0], f[1], f[2], 0},  // w = -z_view = forward distance
+    };
+    for (int c = 0; c < 4; ++c)
+        for (int rr = 0; rr < 4; ++rr) viewProj_[c * 4 + rr] = (float)M[rr][c];
+    double planes[6][4];
+    for (int k = 0; k < 4; ++k) {
+        planes[0][k] = M[3][k] + M[0][k];
+        planes[1][k] = M[3][k] - M[0][k];
+        planes[2][k] = M[3][k] + M[1][k];
+        planes[3][k] = M[3][k] - M[1][k];
+        planes[4][k] = M[3][k] - M[2][k];  // in front of the near plane
+        planes[5][k] = 0;
+    }
+
+    // --- terrain tiles that finished
+    {
+        std::vector<TileResult> done;
+        {
+            std::lock_guard lk(mx_);
+            done.swap(done_);
+        }
+        for (TileResult& t : done) {
+            --tilesInflight_;
+            if (t.gen != gen_) continue;
+            bool dirty = false;  // a stamp landed on it while it was being made
+            if (auto rq = requested_.find(t.key); rq != requested_.end()) {
+                dirty = rq->second;
+                requested_.erase(rq);
+            }
+            int layer = -1;
+            if (auto ex = tiles_.find(t.key); ex != tiles_.end()) {
+                layer = ex->second.layer;
+            } else if (!freeLayers_.empty()) {
+                layer = freeLayers_.back();
+                freeLayers_.pop_back();
+            } else {  // evict the least recently used tile not drawn this frame
+                auto lru = tiles_.end();
+                for (auto it = tiles_.begin(); it != tiles_.end(); ++it)
+                    if (it->second.lastUsed + 1 < frame_ && (lru == tiles_.end() || it->second.lastUsed < lru->second.lastUsed)) lru = it;
+                if (lru == tiles_.end()) continue;
+                layer = lru->second.layer;
+                requested_.erase(lru->first);
+                tiles_.erase(lru);
+            }
+            std::vector<float> texels(t.h.size() * 4);  // (height, forest, detail, -)
+            for (size_t q = 0; q < t.h.size(); ++q) {
+                texels[4 * q] = t.h[q];
+                texels[4 * q + 1] = t.forest[q];
+                texels[4 * q + 2] = 0.0f;  // (free)
+                texels[4 * q + 3] = t.water[q];
+            }
+            gpu_->uploadTexture(heights_, texels.data(), kTileRes, kTileRes, 16, (uint32_t)layer);
+            if (!t.grass.empty()) grass.uploadMask((uint32_t)layer, t.grass);
+            if (canopy_ && t.canopy.size() == (size_t)kTileRes * kTileRes) gpu_->uploadTexture(canopy_, t.canopy.data(), kTileRes, kTileRes, 1, (uint32_t)layer);
+            if (slope_ && t.slope.size() == (size_t)kTileRes * kTileRes * 2) gpu_->uploadTexture(slope_, t.slope.data(), kTileRes, kTileRes, 4, (uint32_t)layer);
+            if (cover_) {  // (none: zeros, over whatever the layer held)
+                static const std::vector<uint8_t> none((size_t)kCoverRes * kCoverRes, 0);
+                const bool has = t.cover.size() == none.size();
+                gpu_->uploadTexture(cover_, has ? t.cover.data() : none.data(), kCoverRes, kCoverRes, 1, (uint32_t)layer);
+            }
+            tiles_[t.key] = {layer, t.zmin, t.zmax, frame_, dirty, t.wet};
+        }
+    }
+
+    // --- grading sites that finished
+    {
+        std::vector<std::pair<uint64_t, std::shared_ptr<const Site>>> done;
+        {
+            std::lock_guard lk(mx_);
+            done.swap(sitesDone_);
+        }
+        for (auto& [k, site] : done) {
+            --sitesInflight_;
+            auto it = sites_.find(k);
+            if (it == sites_.end()) continue;
+            it->second.site = std::move(site);
+            markStale(it->second.box);
+        }
+    }
+
+    // --- road meshes
+    drawList_.clear();
+    meshesWanted_ = 0;
+    roadsDrawn_ = 0;
+    roadTris_ = bridgeTris_ = 0;
+    // Meshes are built here, on the frame: at most 16, and none started
+    // once 6 ms have gone on them (the rest wait for the next frames).
+    int built = 0;
+    const auto buildStart = std::chrono::steady_clock::now();
+    auto canBuild = [&] {
+        return built == 0 || (built < 16 && std::chrono::steady_clock::now() - buildStart < std::chrono::milliseconds(6));
+    };
+    const double rd2 = roadDistance * roadDistance;
+    // Stamps done on the workers.
+    {
+        std::vector<StampDone> done;
+        {
+            std::lock_guard lk(mx_);
+            done.swap(stampDone_);
+        }
+        for (StampDone& d : done) {
+            if (d.gen != stampGen_) continue;
+            --stampsInflight_;
+            auto it = stampJobs_.find(d.key);
+            if (it != stampJobs_.end() && it->second.sig == d.sig && !it->second.done) it->second.st = std::move(d.st), it->second.done = true;
+        }
+        for (auto it = stampJobs_.begin(); it != stampJobs_.end();)  // (ones nobody came back for)
+            it = it->second.done && frame_ - it->second.frame > 600 ? stampJobs_.erase(it) : std::next(it);
+    }
+    const int stampCap = (int)workers.size() * 2;
+    // stamp: makes the job (copying what it needs) that computes the stamp on a worker.
+    auto consider = [&](uint64_t key, auto&& sig, auto&& build, auto&& stamp, const Box& bounds, double zmin, double zmax) {
+        const double x0 = bounds.lo.x - cam.xy.x, y0 = bounds.lo.y - cam.xy.y, x1 = bounds.hi.x - cam.xy.x, y1 = bounds.hi.y - cam.xy.y;
+        if (boxDist2(x0, y0, 0, x1, y1, 0) > rd2) return;
+        Mesh& m = meshes_[key];
+        m.lastSeen = frame_;
+        const uint64_t s = sig();
+        if (m.sig != s || !m.vb) {
+            auto jt = stampJobs_.find(key);
+            const bool ready = jt != stampJobs_.end() && jt->second.sig == s && jt->second.done;
+            if (!ready && (jt == stampJobs_.end() || jt->second.sig != s) && stampsInflight_ < stampCap) {
+                StampJob& j = stampJobs_[key];
+                j = StampJob{s, nullptr, false, frame_};
+                ++stampsInflight_;
+                workers.submit([this, key, s, gen = stampGen_, job = stamp()] {
+                    StampDone d{key, gen, s, job()};
+                    std::lock_guard lk(mx_);
+                    stampDone_.push_back(std::move(d));
+                });
+            }
+            if (ready && canBuild()) {
+                std::vector<uint8_t> data;
+                m.ox = bounds.lo.x;
+                m.oy = bounds.lo.y;
+                Builder B{data, m.ox, m.oy};
+                std::shared_ptr<Stamp> st = std::move(jt->second.st);
+                stampJobs_.erase(jt);
+                build(B, *st);
+                gpu_->releaseBuffer(m.vb);
+                m.vb = nullptr;
+                m.count = (uint32_t)(data.size() / 16);
+                if (m.count) {
+                    m.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
+                    gpu_->uploadBuffer(m.vb, data.data(), (uint32_t)data.size());
+                }
+                setStamp(key, std::move(st));
+                m.bridgeTris = (uint32_t)(B.bridgeVerts / 3);
+                m.sig = s;
+                m.bounds = bounds;
+                m.zmin = zmin;
+                m.zmax = zmax;
+                ++built;
+            } else {
+                ++meshesWanted_;
+            }
+        }
+        if (m.vb && boxVisible((const double(*)[4])planes, x0, y0, m.zmin - 60 - cam.z, x1, y1, m.zmax + 5 - cam.z)) {
+            drawList_.push_back(&m);
+            ++roadsDrawn_;
+            bridgeTris_ += m.bridgeTris, roadTris_ += m.count / 3 - m.bridgeTris;
+        }
+    };
+    // Stretches of road under junction surfaces (not drawn as road).
+    std::unordered_map<EdgeKey, Claims, EdgeKeyHash> claims;
+    for (const Intersection& ix : intersections)
+        for (const IxLegGeom& g : ix.legs) claims[g.key].push_back({g.claim0, g.claim1});
+    static const Claims noClaims;
+    // Ramp gores (recomputed when the road set changes).
+    {
+        uint64_t h = roads.size();
+        for (const RoadRef& rr : roads)
+            h = hashCombine(h, roadSig(*rr.road) ^ (uint64_t)(uintptr_t)rr.road);
+        if (h != goresSig_) {
+            std::vector<const Road*> rs;
+            for (const RoadRef& rr : roads) rs.push_back(rr.road);
+            gores_ = std::getenv("RG_NO_GORES") ? std::vector<Gore>{} : branchGores(rs);
+            if (std::getenv("RG_DEBUG_CUTS"))
+                for (const Road* r : rs)
+                    if (r->finalized && (r->cutStart > 0 || r->cutEnd > 0)) {
+                        size_t i0, i1;
+                        drawRange(*r, i0, i1);
+                        const Pose a = r->align.at(i0 * r->step), b = r->align.at(i1 * r->step);
+                        std::printf("cut road ends (%.1f,%.1f) (%.1f,%.1f) lanes %d/%d lw %.2f div %d\n", a.p.x, a.p.y, b.p.x, b.p.y,
+                                    r->xs.count(0, LaneKind::Driving), r->xs.count(1, LaneKind::Driving), r->xs.laneWidth(), (int)r->xs.divided());
+                    }
+            if (const char* ne = std::getenv("RG_DEBUG_NEAR")) {
+                double qx = 0, qy = 0;
+                std::sscanf(ne, "%lf,%lf", &qx, &qy);
+                for (const Road* r : rs) {
+                    if (!r->finalized || r->pts.size() < 2) continue;
+                    size_t i0, i1;
+                    drawRange(*r, i0, i1);
+                    const V2 a = r->align.at(i0 * r->step).p, b = r->align.at(i1 * r->step).p;
+                    if (dist(a, V2{qx, qy}) < 80 || dist(b, V2{qx, qy}) < 80) {
+                        for (const GoreSpan& g : goreSpans(*r, gores_)) std::printf("  span L %.0f [%.1f %.1f] side %d\n", r->align.length, g.s0, g.s1, g.side);
+                        for (const Gore& g : gores_)
+                            if (g.a == r || g.b == r)
+                                std::printf("  gore a %s tip %.1f end %.1f aSide %d aEdge %d | b %s [%.1f %.1f] bEdge %d\n",
+                                            g.a == r ? "me" : "other", g.aTip, g.aEnd, g.aSide, g.aEdge, g.b == r ? "me" : "other", g.b0, g.b1, g.bEdge);
+                    }
+                    if (dist(a, V2{qx, qy}) < 80 || dist(b, V2{qx, qy}) < 80)
+                        std::printf("near: %s cls %d ramp %d L %.0f drawn (%.1f,%.1f)-(%.1f,%.1f) lanes at ends %d/%d, %d/%d, paved %.1f+%.1f / %.1f+%.1f\n",
+                                    r->xs.oneWay() ? "oneway" : "twoway", (int)r->roadClass, (int)r->isRamp, r->align.length, a.x, a.y, b.x, b.y,
+                                    r->xs.lanesAt(0, i0 * r->step), r->xs.lanesAt(1, i0 * r->step), r->xs.lanesAt(0, i1 * r->step),
+                                    r->xs.lanesAt(1, i1 * r->step), r->xs.pavedEdge(1, i0 * r->step), r->xs.pavedEdge(0, i0 * r->step),
+                                    r->xs.pavedEdge(1, i1 * r->step), r->xs.pavedEdge(0, i1 * r->step));
+                }
+            }
+            if (std::getenv("RG_DEBUG_RAMPENDS"))
+                for (const Road* r : rs)
+                    if (r->finalized && r->isRamp) {
+                        const Pose a = r->align.at(0), b = r->align.at(r->align.length);
+                        std::printf("ramp ends (%.1f,%.1f) (%.1f,%.1f) lanes %d/%d lw %.2f\n", a.p.x, a.p.y, b.p.x, b.p.y,
+                                    r->xs.lanesAt(0, 0.5), r->xs.lanesAt(0, r->align.length - 0.5), r->xs.laneWidth());
+                    }
+            if (std::getenv("RG_DEBUG_GORES"))
+                for (const Gore& g : gores_)
+                    std::printf("gore tip (%.0f,%.0f) len %.0f a:%s side %d edge %d  b:%s side %d edge %d\n",
+                                g.a->align.at(g.aTip).p.x, g.a->align.at(g.aTip).p.y, std::abs(g.aEnd - g.aTip),
+                                g.a->isRamp ? "ramp" : g.a->roadClass == kFreeway ? "fwy" : "road", g.aSide, g.aEdge,
+                                g.b->isRamp ? "ramp" : g.b->roadClass == kFreeway ? "fwy" : "road", g.bSide, g.bEdge);
+            goresSig_ = h;
+            portals_.clear();
+            for (const Road* r : rs) {
+                if (!r->finalized || r->roadZ.size() != r->pts.size()) continue;
+                const size_t n = r->kind.size();
+                for (size_t k = 0; k + 1 < n; ++k) {
+                    const bool in = r->kind[k] == kGround && r->kind[k + 1] == kTunnel, out = r->kind[k] == kTunnel && r->kind[k + 1] == kGround;
+                    if (!in && !out) continue;
+                    // The face: 0.3 m past the last ground sample (as the headwall).
+                    const double s = in ? k * r->step + 0.3 : (k + 1) * r->step - 0.3;
+                    const Sta q = staAt(*r, s);
+                    const double EL = r->xs.pavedEdge(1, s), ER = -r->xs.pavedEdge(0, s), mid = 0.5 * (EL + ER);
+                    const V2 t{q.n.y, -q.n.x};
+                    const TunnelShape tsh = tunnelShape(r->roadClass == kCountry && !r->isRamp ? kCountry : kHighway);
+                    const double hw = 0.5 * (EL - ER) + tsh.side;
+                    // The road's grade into the tunnel and its bank (rise per m to
+                    // the left of that direction), so the cut-out follows the tube.
+                    const double ds = in ? 6.0 : -6.0, zc = q.z - q.bank * mid;
+                    const Sta q2 = staAt(*r, std::clamp(s + ds, 0.0, (double)(n - 1) * r->step));
+                    const double grade = (q2.z - q2.bank * mid - zc) / 6.0, bank = in ? -q.bank : q.bank;
+                    portals_.push_back({q.p + q.n * mid, in ? t : t * -1.0, zc + tsh.roof(hw) + 0.2, hw + 0.15, tsh.riseFor(hw), tsh.wall + 0.3, grade, bank});
+                }
+            }
+        }
+    }
+    for (const RoadRef& rr : roads) {
+        const Road& rd = *rr.road;
+        if (!rd.finalized || rd.pts.size() < 2 || rd.roadZ.size() != rd.pts.size()) continue;
+        double zmin = 1e30, zmax = -1e30;
+        for (float z : rd.roadZ) { zmin = std::min(zmin, (double)z); zmax = std::max(zmax, (double)z); }
+        auto cit = claims.find(rd.key);
+        const Claims& cl = cit == claims.end() ? noClaims : cit->second;
+        auto sig = [&] {
+            uint64_t h = roadSig(rd);
+            for (auto [a, b] : cl) h = hashCombine(h, hashCombine((uint64_t)std::llround(a * 100), (uint64_t)std::llround(b * 100)));
+            for (const Gore& g : gores_)
+                if (g.a == &rd || g.b == &rd)
+                    h = hashCombine(h, hashCombine((uint64_t)std::llround(g.b0 * 100 + g.b1), (uint64_t)std::llround(g.aEnd * 100 + g.aTip)));
+            return h;
+        };
+        [&] {
+            const Box rb = rd.bounds.expanded(40);
+            if (boxDist2(rb.lo.x - cam.xy.x, rb.lo.y - cam.xy.y, 0, rb.hi.x - cam.xy.x, rb.hi.y - cam.xy.y, 0) > rd2) return;
+            RoadLod& L = roadLods_[rr.key];
+            L.lastSeen = frame_;
+            const uint64_t s = sig();
+            // Its stamp (on the workers).
+            if (L.stampSig != s) {
+                auto jt = stampJobs_.find(rr.key);
+                if (jt != stampJobs_.end() && jt->second.sig == s && jt->second.done) {
+                    L.st = std::move(jt->second.st);
+                    L.stampSig = s;
+                    stampJobs_.erase(jt);
+                    setStamp(rr.key, L.st);
+                } else if ((jt == stampJobs_.end() || jt->second.sig != s) && stampsInflight_ < stampCap) {
+                    stampJobs_[rr.key] = StampJob{s, nullptr, false, frame_};
+                    ++stampsInflight_;
+                    workers.submit([this, key = rr.key, s, gen = stampGen_, rdc = std::make_shared<const Road>(rd), T = T, ew = earthworks, cl = cl] {
+                        StampDone d{key, gen, s, makeStamp(*rdc, T, ew, cl)};
+                        std::lock_guard lk(mx_);
+                        stampDone_.push_back(std::move(d));
+                    });
+                }
+            }
+            constexpr double C = kRoadCell;
+            auto lodAt = [&](double d2) { return d2 < 500.0 * 500.0 ? 0 : d2 < 2000.0 * 2000.0 ? 1 : 2; };
+            auto cellD2 = [&](uint64_t ck) {
+                const double cx = (int32_t)(uint32_t)(ck >> 32) * C - cam.xy.x, cy = (int32_t)(uint32_t)ck * C - cam.xy.y;
+                return boxDist2(cx, cy, zmin - cam.z, cx + C, cy + C, zmax - cam.z);
+            };
+            std::vector<uint64_t> cells;
+            for (int l = 0; l < 3; ++l) cells.insert(cells.end(), L.cells[l].begin(), L.cells[l].end());
+            std::sort(cells.begin(), cells.end());
+            cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+            bool want[3] = {false, false, false};
+            if (cells.empty()) want[lodAt(boxDist2(rb.lo.x - cam.xy.x, rb.lo.y - cam.xy.y, zmin - cam.z, rb.hi.x - cam.xy.x, rb.hi.y - cam.xy.y, zmax - cam.z))] = true;
+            for (uint64_t ck : cells) want[lodAt(cellD2(ck))] = true;
+            auto meshKey = [&](int lod, uint64_t ck) { return hashCombine(hashCombine(rr.key, 0xCE110ull + (uint64_t)lod), ck); };
+            // Build the details wanted (once its stamp is in).
+            for (int lod = 0; lod < 3; ++lod) {
+                if (!want[lod] || (L.stampSig == s && L.builtSig[lod] == s)) continue;
+                if (L.stampSig != s || !canBuild()) { ++meshesWanted_; continue; }
+                std::vector<uint8_t> data;
+                Builder B{data, rb.lo.x, rb.lo.y};
+                buildRoad(rd, T, B, cl, *L.st, gores_, lod);
+                std::unordered_map<uint64_t, std::vector<uint8_t>> parts;
+                for (size_t t = 0; t + 48 <= data.size(); t += 48) {
+                    float v[12];
+                    std::memcpy(v, data.data() + t, 48);
+                    const double x = B.ox + (v[0] + v[4] + v[8]) / 3.0, y = B.oy + (v[1] + v[5] + v[9]) / 3.0;
+                    const uint64_t ck = ((uint64_t)(uint32_t)(int32_t)std::floor(x / C) << 32) | (uint32_t)(int32_t)std::floor(y / C);
+                    std::vector<uint8_t>& o = parts[ck];
+                    o.insert(o.end(), data.begin() + t, data.begin() + t + 48);
+                }
+                for (uint64_t ck : L.cells[lod])
+                    if (!parts.count(ck))
+                        if (auto it = meshes_.find(meshKey(lod, ck)); it != meshes_.end()) gpu_->releaseBuffer(it->second.vb), meshes_.erase(it);
+                L.cells[lod].clear();
+                for (auto& [ck, d] : parts) {
+                    Mesh& m = meshes_[meshKey(lod, ck)];
+                    gpu_->releaseBuffer(m.vb);
+                    m.count = (uint32_t)(d.size() / 16);
+                    m.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)d.size());
+                    gpu_->uploadBuffer(m.vb, d.data(), (uint32_t)d.size());
+                    m.ox = B.ox, m.oy = B.oy;
+                    Box bb;
+                    double z0 = 1e30, z1 = -1e30;
+                    for (size_t q = 0; q + 16 <= d.size(); q += 16) {
+                        float v[3];
+                        std::memcpy(v, d.data() + q, 12);
+                        bb.add(V2{B.ox + v[0], B.oy + v[1]});
+                        z0 = std::min(z0, (double)v[2]), z1 = std::max(z1, (double)v[2]);
+                    }
+                    m.bounds = bb, m.zmin = z0, m.zmax = z1, m.sig = s, m.bridgeTris = 0, m.lastSeen = frame_;
+                    L.cells[lod].push_back(ck);
+                }
+                L.builtSig[lod] = s;
+                ++built;
+                for (uint64_t ck : L.cells[lod]) cells.push_back(ck);
+                std::sort(cells.begin(), cells.end());
+                cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+            }
+            // Draw each cell at its detail (or, until that's built, the nearest one there is, current ones first).
+            bool any = false;
+            for (int l = 0; l < 3; ++l)
+                for (uint64_t ck : L.cells[l])
+                    if (auto it = meshes_.find(meshKey(l, ck)); it != meshes_.end()) it->second.lastSeen = frame_;
+            for (uint64_t ck : cells) {
+                const int w = lodAt(cellD2(ck));
+                const Mesh* show = nullptr;
+                int best = 1 << 20;
+                for (int l = 0; l < 3; ++l) {
+                    auto it = meshes_.find(meshKey(l, ck));
+                    if (it == meshes_.end() || !it->second.vb) continue;
+                    const int score = (it->second.sig == s ? 0 : 100) + std::abs(l - w);
+                    if (score < best) best = score, show = &it->second;
+                }
+                if (!show) continue;
+                const Box& bb = show->bounds;
+                if (!boxVisible((const double(*)[4])planes, bb.lo.x - cam.xy.x, bb.lo.y - cam.xy.y, show->zmin - 60 - cam.z, bb.hi.x - cam.xy.x,
+                                bb.hi.y - cam.xy.y, show->zmax + 5 - cam.z))
+                    continue;
+                drawList_.push_back(show);
+                roadTris_ += show->count / 3;
+                any = true;
+            }
+            roadsDrawn_ += any;
+        }();
+        // Its bridges, each its own mesh at a detail for its distance:
+        // full within 350 m, plainer to 1.2 km, the silhouette beyond. A
+        // detail not built yet (a few a frame) leaves another one showing.
+        const std::vector<BridgeRun> runs = std::find(rd.kind.begin(), rd.kind.end(), kBridge) != rd.kind.end() ? bridgeRuns(rd) : std::vector<BridgeRun>{};
+        const uint64_t rdSig = runs.empty() ? 0 : roadSig(rd);
+        // (A long viaduct in pieces, each its own mesh and detail.)
+        for (const BridgeRun& b : runs)
+          for (auto [w0, w1] : bridgePieces(rd, b)) {
+            bool shown = false;
+            for (auto [d0, d1] : drawnRanges(rd, cl)) shown |= d1 > w0 && d0 < w1;
+            if (!shown) continue;
+            Box bb;
+            double zt = -1e30;
+            const size_t i0 = (size_t)std::max(0.0, std::floor(w0 / rd.step) - 1), i1 = std::min(rd.pts.size() - 1, (size_t)std::ceil(w1 / rd.step) + 1);
+            for (size_t i = i0; i <= i1; ++i) bb.add(rd.pts[i]), zt = std::max(zt, (double)rd.roadZ[i]);
+            bb = bb.expanded(w1 - w0 < b.sB - b.sA ? 70 : 30);  // (a piece's truss may reach past its ends)
+            const double x0 = bb.lo.x - cam.xy.x, y0 = bb.lo.y - cam.xy.y, x1 = bb.hi.x - cam.xy.x, y1 = bb.hi.y - cam.xy.y;
+            const double d2 = boxDist2(x0, y0, zt - 150 - cam.z, x1, y1, zt + 12 - cam.z);
+            if (d2 > rd2) continue;
+            static const char* forced = std::getenv("RG_BRIDGELOD");  // (testing: one detail everywhere)
+            const int want = forced ? std::atoi(forced) : d2 < 350.0 * 350.0 ? 0 : d2 < 1200.0 * 1200.0 ? 1 : 2;
+            const uint64_t base = hashCombine(hashCombine(rr.key, 0xB21D6Eull + b.i0), (uint64_t)std::llround(w0 * 10)), s = hashCombine(rdSig, b.i1);
+            auto keyOf = [&](int lod) { return hashCombine(base, (uint64_t)lod + 1); };
+            Mesh& m = meshes_[keyOf(want)];
+            m.lastSeen = frame_;
+            // (built: its signature, even if nothing came of it)
+            if (m.sig != s && canBuild()) {
+                std::vector<uint8_t> data;
+                m.ox = bb.lo.x, m.oy = bb.lo.y;
+                Builder B{data, m.ox, m.oy};
+                buildBridge(rd, T, B, b, want, goreSpans(rd, gores_), w0, w1);
+                gpu_->releaseBuffer(m.vb);
+                m.vb = nullptr;
+                m.count = (uint32_t)(data.size() / 16);
+                if (m.count) {
+                    m.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
+                    gpu_->uploadBuffer(m.vb, data.data(), (uint32_t)data.size());
+                }
+                m.sig = s, m.bounds = bb, m.zmin = zt - 150, m.zmax = zt + 12;
+                ++built;
+            } else if (m.sig != s) {
+                ++meshesWanted_;
+            }
+            const Mesh* show = m.vb && m.sig == s ? &m : nullptr;
+            for (int lod = 0; lod < 3 && !show; ++lod) {  // (meanwhile another detail, if current)
+                auto it = meshes_.find(keyOf(lod));
+                if (it != meshes_.end() && it->second.vb && it->second.sig == s) it->second.lastSeen = frame_, show = &it->second;
+            }
+            if (show && boxVisible((const double(*)[4])planes, x0, y0, show->zmin - cam.z, x1, y1, show->zmax - cam.z)) {
+                drawList_.push_back(show);
+                bridgeTris_ += show->count / 3;
+            }
+        }
+    }
+    std::unordered_map<EdgeKey, const Road*, EdgeKeyHash> byKey;
+    for (const RoadRef& rr : roads)
+        if (rr.road->finalized) byKey[rr.road->key] = rr.road;
+    for (size_t k = 0; k < intersections.size(); ++k) {
+        const Intersection& ix = intersections[k];
+        if (ix.outline.empty()) continue;
+        Box b;
+        for (V2 p : ix.outline) b.add(p);
+        // The pad follows its legs, so it changes when they do.
+        auto sig = [&] {
+            uint64_t h = hashCombine(ix.outline.size() + 1, ix.legs.size());
+            for (const IxLegGeom& g : ix.legs) {
+                auto it = byKey.find(g.key);
+                h = hashCombine(h, it == byKey.end() ? 7 : roadSig(*it->second));
+            }
+            return h;
+        };
+        consider((1ull << 62) | k, sig, [&](Builder& B, const Stamp& st) { buildIntersection(ix, st, T, B); },
+                 [&] {
+                     // (its legs' roads copied: the pad's stamp reads them)
+                     std::vector<std::shared_ptr<const Road>> legs;
+                     for (const IxLegGeom& g : ix.legs)
+                         if (auto it = byKey.find(g.key); it != byKey.end()) legs.push_back(std::make_shared<const Road>(*it->second));
+                     return [ix = ix, T = T, ew = earthworks, legs = std::move(legs)] {
+                         std::unordered_map<EdgeKey, const Road*, EdgeKeyHash> m;
+                         for (const auto& r : legs) m[r->key] = r.get();
+                         return makeStamp(ix, T, ew, lookupRoad, &m);
+                     };
+                 },
+                 b, ix.z - 3, ix.z + 3);
+    }
+    if (stampsDirty_ && (meshesWanted_ == 0 || frame_ - lastPlan_ > 120)) {
+        static const bool off = std::getenv("RG_NO_SITES") != nullptr;  // debugging: stamps only
+        if (off) stampsDirty_ = false;
+        else replanSites();
+    }
+    // --- select terrain nodes (and note the tiles still missing)
+    nodes_.clear();
+    want_.clear();
+    const double St = nodeSize(kTopLevel);
+    const int64_t rx0 = (int64_t)std::floor((cam.xy.x - viewDistance) / St), rx1 = (int64_t)std::floor((cam.xy.x + viewDistance) / St);
+    const int64_t ry0 = (int64_t)std::floor((cam.xy.y - viewDistance) / St), ry1 = (int64_t)std::floor((cam.xy.y + viewDistance) / St);
+    for (int64_t y = ry0; y <= ry1; ++y)
+        for (int64_t x = rx0; x <= rx1; ++x) selectNode(kTopLevel, x, y, planes);
+    {
+        auto pri = [&](const TileKey& k) {
+            const double S = nodeSize(k.level);
+            return -k.level * 1e12 + dist2(V2{(k.x + 0.5) * S, (k.y + 0.5) * S}, cam.xy);
+        };
+        std::sort(want_.begin(), want_.end(), [&](auto& a, auto& b) { return pri(a) < pri(b); });
+        const int cap = (int)workers.size() * 2;
+        size_t issued = 0;
+        for (const TileKey& k : want_) {
+            if (tilesInflight_ >= cap) break;
+            ++tilesInflight_;
+            ++issued;
+            const double S = nodeSize(k.level), spc = S / kGrid, ox = k.x * S, oy = k.y * S;
+            std::vector<std::shared_ptr<const Stamp>> st;
+            std::vector<std::shared_ptr<const Site>> sites;
+            const Box tb{{ox - kBorder * spc, oy - kBorder * spc}, {ox + S + kBorder * spc, oy + S + kBorder * spc}};
+            for (auto& [sk, sp] : stamps_)
+                if (sp->box.overlaps(tb)) st.push_back(sp);
+            for (auto& [sk, ss] : sites_)
+                if (ss.site && ss.box.expanded(16).overlaps(tb)) sites.push_back(ss.site);
+            workers.submit([this, k, spc, ox, oy, T = T, gen = gen_, st = std::move(st), sites = std::move(sites), ew = earthworks] {
+                TileResult res{gen, k, std::vector<float>((size_t)kTileRes * kTileRes), std::vector<float>((size_t)kTileRes * kTileRes),
+                               {}, 1e30f, -1e30f, false, {}, {}, {}, {}};
+                for (int j = 0; j < kTileRes; ++j)
+                    for (int i = 0; i < kTileRes; ++i) {
+                        double cs;
+                        const size_t q = (size_t)j * kTileRes + i;
+                        res.h[q] = (float)T.sample(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, &cs);
+                        res.forest[q] = (float)cs;
+                    }
+                const std::vector<float> nat = res.h, natForest = res.forest;
+                std::vector<float> prio(res.h.size(), 1e30f);
+                std::vector<float> influence(res.h.size(), 0.0f);  // how much any stamp shapes each sample (0..1)
+                // (The forest channel stays natural: it's the ground's woods
+                // floor, whose grass runs up to the road. The stamps' and
+                // sites' clearing is for trees, which aren't drawn yet.)
+                std::vector<float> cleared = res.forest;
+                for (const auto& sp : st) applyStamp(*sp, ew, res.h, cleared, kTileRes, kTileRes, ox - kBorder * spc, oy - kBorder * spc, spc, &prio, true, &influence);
+                // Inside a grading site its solution replaces the stamps.
+                for (const auto& site : sites)
+                    for (int j = 0; j < kTileRes; ++j)
+                        for (int i = 0; i < kTileRes; ++i) {
+                            float dz, woods;
+                            if (!site->sample(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, dz, woods)) continue;
+                            const size_t q = (size_t)j * kTileRes + i;
+                            res.h[q] = nat[q] + dz;
+                            cleared[q] = natForest[q] * woods;
+                        }
+                std::vector<uint8_t> inSiteAny(res.h.size(), 0);
+                {  // ... but tunnels there are still buried
+                    std::vector<uint8_t>& inSite = inSiteAny;
+                    bool anySite = false;
+                    for (const auto& site : sites)
+                        for (int j = 0; j < kTileRes; ++j)
+                            for (int i = 0; i < kTileRes; ++i) {
+                                float dz, woods;
+                                if (site->sample(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, dz, woods)) inSite[(size_t)j * kTileRes + i] = 1, anySite = true;
+                            }
+                    if (anySite)
+                        for (const auto& sp : st) coverTunnels(*sp, res.h, kTileRes, kTileRes, ox - kBorder * spc, oy - kBorder * spc, spc, &inSite, &influence);
+                }
+                // The slope at each sample (central differences; one-sided at
+                // the tile's edge, which no pixel reaches), as half floats:
+                // terrain.frag's normals, blended between samples.
+                res.slope.resize(res.h.size() * 2);
+                for (int j = 0; j < kTileRes; ++j)
+                    for (int i = 0; i < kTileRes; ++i) {
+                        auto H = [&](int a, int b) { return res.h[(size_t)std::clamp(b, 0, kTileRes - 1) * kTileRes + std::clamp(a, 0, kTileRes - 1)]; };
+                        const int i0 = std::max(i - 1, 0), i1 = std::min(i + 1, kTileRes - 1), j0 = std::max(j - 1, 0), j1 = std::min(j + 1, kTileRes - 1);
+                        const size_t q = (size_t)j * kTileRes + i;
+                        res.slope[2 * q] = toHalf((H(i1, j) - H(i0, j)) / (float)((i1 - i0) * spc));
+                        res.slope[2 * q + 1] = toHalf((H(i, j1) - H(i, j0)) / (float)((j1 - j0) * spc));
+                    }
+                for (int j = kBorder; j <= kGrid + kBorder; ++j)
+                    for (int i = kBorder; i <= kGrid + kBorder; ++i) {
+                        const float h = res.h[(size_t)j * kTileRes + i];
+                        res.zmin = std::min(res.zmin, h);
+                        res.zmax = std::max(res.zmax, h);
+                    }
+                // Water: the surface over each sample (the sea, a lake, a
+                // river), reaching a few samples past a river's edge so the
+                // water's coarser mesh lies flat across its banks (the ground
+                // hides it there; the shader drops it where it's under the
+                // ground). Streams narrower than half a sample aren't drawn
+                // at this level (they'd be dots).
+                res.water.resize(res.h.size());
+                const double pad = std::min(3.0 * spc, 60.0);
+                for (int j = 0; j < kTileRes; ++j)
+                    for (int i = 0; i < kTileRes; ++i) {
+                        const size_t q = (size_t)j * kTileRes + i;
+                        const float w = (float)T.water(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, pad, 0.5 * spc);
+                        res.water[q] = w;
+                        if (res.h[q] < w) {
+                            res.wet = true;
+                            res.forest[q] = 0.0f;
+                            res.zmax = std::max(res.zmax, w);
+                        }
+                        // No river or stream water where a road's earthworks
+                        // shape the ground (filled over: it stops at the
+                        // embankment's foot, as through a culvert; none in a
+                        // cutting); bridges leave the ground alone, so rivers
+                        // run on under them. Flagged by a negative forest (the
+                        // water shader drops it), not by moving the surface:
+                        // the water's vertices stay level. The sea stays.
+                        if (influence[q] > 0.3f && w > (float)T.waterLevel) res.forest[q] = -1.0f;
+                    }
+                res.zmin = std::min(res.zmin, (float)T.waterLevel);
+                res.zmax = std::max(res.zmax, (float)T.waterLevel);
+                if (k.level == 0) res.grass = grassMask(res.h, res.water, res.forest, kTileRes, kBorder, spc, ox, oy, st);
+                {  // the woods' cover for trees (roads 6 m clear), for the canopy shell
+                    const std::vector<float> wc = woodsCover(res.h, cleared, res.water, kTileRes, ox - kBorder * spc, oy - kBorder * spc, spc, st, 6.0);
+                    res.canopy.resize(wc.size());
+                    for (size_t q = 0; q < wc.size(); ++q) res.canopy[q] = (uint8_t)std::lround(std::clamp(wc[q], 0.0f, 1.0f) * 255.0f);
+                    // ... and fine, for its colour: only where a node may be drawn past where the canopy starts, and only with woods in it
+                    if (k.level >= 2 && *std::max_element(natForest.begin(), natForest.end()) > 0.0f)
+                        res.cover = woodsCoverFine(T, res.h, res.water, kTileRes, kBorder, spc, ox, oy, kGrid * spc, st);
+                }
+                std::lock_guard lk(mx_);
+                done_.push_back(std::move(res));
+            });
+        }
+        // The rest get asked for again next frame (they're still missing).
+        for (size_t i = issued; i < want_.size(); ++i) requested_.erase(want_[i]);
+        tilesWanted_ = want_.size() - issued;
+    }
+    {  // grass and flowers on the finest nodes drawn
+        std::vector<Scatter::Node> g;
+        for (const NodeDraw& nd : nodes_)
+            if (nd.level == 0)
+                if (auto it = tiles_.find(nd.key); it != tiles_.end())
+                    g.push_back({nd.ox, nd.oy, nd.layer, it->second.zmin, it->second.zmax});
+        float det[4];
+        detailParams(det);
+        grass.plan(g, cam.xy, cam.z, (const double(*)[4])planes, det);
+        // (The flowers sway in the grass's wind.)
+        flowers.p.wind = grass.p.wind, flowers.p.windSpeed = grass.p.windSpeed, flowers.p.windDirDeg = grass.p.windDirDeg;
+        flowers.plan(g, cam.xy, cam.z, (const double(*)[4])planes, det);
+        const ScatterParams& gp = grass.p;
+        const float wind[4] = {(float)std::cos(gp.windDirDeg * M_PI / 180), (float)std::sin(gp.windDirDeg * M_PI / 180), gp.wind, gp.windSpeed};
+        updateTrees(planes, wind);
+    }
+
+    for (auto it = sigs_.begin(); it != sigs_.end();)  // (roads gone, or moved in memory)
+        it = it->second.used + 600 < frame_ ? sigs_.erase(it) : std::next(it);
+    for (auto it = roadLods_.begin(); it != roadLods_.end();)  // (its meshes go with it: they're touched together)
+        it = it->second.lastSeen + 600 < frame_ ? roadLods_.erase(it) : std::next(it);
+    for (auto it = meshes_.begin(); it != meshes_.end();) {
+        if (it->second.lastSeen + 600 < frame_) {
+            gpu_->releaseBuffer(it->second.vb);
+            it = meshes_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void View3D::updateTrees(const double planes[6][4], const float wind[4]) {
+    if (!trees.ready() || !T_ || !workers_) {
+        treeWanted_ = 0;
+        return;
+    }
+    // Finished cells into their slots.
+    {
+        std::vector<TreeResult> done;
+        {
+            std::lock_guard lk(mx_);
+            done.swap(treeDone_);
+        }
+        for (TreeResult& r : done) {
+            --treeInflight_;
+            if (r.gen != gen_) continue;
+            const uint64_t k = treeKey(r.x, r.y);
+            bool dirty = false;
+            if (auto rq = treeRequested_.find(k); rq != treeRequested_.end()) {
+                dirty = rq->second;
+                treeRequested_.erase(rq);
+            }
+            if (r.nat) treeNat_[k] = r.nat;
+            TreeCell& c = treeCells_[k];
+            if (c.slot < 0) {
+                if (treeFreeSlots_.empty()) { treeCells_.erase(k); continue; }
+                c.slot = treeFreeSlots_.back();
+                treeFreeSlots_.pop_back();
+            }
+            trees.upload(c.slot, r.trees);
+            c.count = (uint32_t)r.trees.size();
+            c.zmin = r.zmin, c.zmax = r.zmax;
+            c.stale = dirty || r.sig != treeSig_;
+        }
+    }
+    const uint64_t sig = trees.placementSig();
+    if (sig != treeSig_) {  // placement changed: every cell again (the old ones drawn meanwhile)
+        treeSig_ = sig;
+        for (auto& [k, c] : treeCells_) c.stale = true;
+        for (auto& [k, d] : treeRequested_) d = true;
+    }
+    // Cells within reach: kept, asked for (nearest first); the rest let go.
+    const double reach = trees.p.maxDist * (1 + trees.p.lodJitter) + 60.0;
+    const int64_t cx0 = (int64_t)std::floor((cam.xy.x - reach) / kTreeCell), cx1 = (int64_t)std::floor((cam.xy.x + reach) / kTreeCell);
+    const int64_t cy0 = (int64_t)std::floor((cam.xy.y - reach) / kTreeCell), cy1 = (int64_t)std::floor((cam.xy.y + reach) / kTreeCell);
+    auto cellDist2 = [&](int64_t x, int64_t y) {
+        const double x0 = x * kTreeCell - cam.xy.x, y0 = y * kTreeCell - cam.xy.y;
+        const double dx = x0 > 0 ? x0 : x0 + kTreeCell < 0 ? -(x0 + kTreeCell) : 0.0, dy = y0 > 0 ? y0 : y0 + kTreeCell < 0 ? -(y0 + kTreeCell) : 0.0;
+        return dx * dx + dy * dy;
+    };
+    for (auto it = treeCells_.begin(); it != treeCells_.end();) {
+        const int64_t x = (int32_t)(it->first >> 32), y = (int32_t)(it->first & 0xffffffffu);
+        if (cellDist2(x, y) > (reach + 2 * kTreeCell) * (reach + 2 * kTreeCell)) {
+            if (it->second.slot >= 0) treeFreeSlots_.push_back(it->second.slot);
+            treeNat_.erase(it->first);
+            it = treeCells_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    std::vector<std::pair<double, std::pair<int64_t, int64_t>>> want;
+    for (int64_t y = cy0; y <= cy1; ++y)
+        for (int64_t x = cx0; x <= cx1; ++x) {
+            const double d2 = cellDist2(x, y);
+            if (d2 > reach * reach) continue;
+            const uint64_t k = treeKey(x, y);
+            if (treeRequested_.count(k)) continue;
+            auto it = treeCells_.find(k);
+            if (it != treeCells_.end() && !it->second.stale) continue;
+            want.push_back({d2, {x, y}});
+        }
+    std::sort(want.begin(), want.end());
+    const int cap = (int)workers_->size() * 2;
+    size_t issued = 0;
+    const uint64_t seed = T_->seed;
+    for (const auto& [d2, xy] : want) {
+        if (treeInflight_ + tilesInflight_ >= cap) break;
+        const auto [x, y] = xy;
+        ++treeInflight_;
+        ++issued;
+        treeRequested_[treeKey(x, y)] = false;
+        // (8 m: heights between samples are bilinear, trees sink a little anyway; the woods' edge is smooth)
+        constexpr double spc = 8.0;
+        constexpr int border = 3;
+        constexpr int res = (int)(kTreeCell / spc) + 1 + 2 * border;
+        const double x0 = x * kTreeCell - border * spc, y0 = y * kTreeCell - border * spc;
+        const Box cb{{x0, y0}, {x0 + (res - 1) * spc, y0 + (res - 1) * spc}};
+        std::vector<std::shared_ptr<const Stamp>> st;
+        std::vector<std::shared_ptr<const Site>> sites;
+        for (auto& [sk, sp] : stamps_)
+            if (sp->box.expanded(10).overlaps(cb)) st.push_back(sp);
+        for (auto& [sk, ss] : sites_)
+            if (ss.site && ss.box.expanded(16).overlaps(cb)) sites.push_back(ss.site);
+        std::shared_ptr<const TreeNat> natIn;
+        if (auto it = treeNat_.find(treeKey(x, y)); it != treeNat_.end()) natIn = it->second;
+        workers_->submit([this, x, y, x0, y0, seed, T = T_, gen = gen_, sig = treeSig_, st = std::move(st), sites = std::move(sites),
+                          ew = earthworks, natIn] {
+            const size_t n = (size_t)res * res;
+            std::shared_ptr<const TreeNat> nat = natIn;
+            if (!nat) {
+                auto g = std::make_shared<TreeNat>();
+                // No woods anywhere near (the woods field alone, cheap: no rivers, no erosion): nothing more to sample.
+                double most = 0;
+                for (int j = 0; j <= 8 && most <= 0.0; ++j)
+                    for (int i = 0; i <= 8; ++i) {
+                        double cs = 0;
+                        T->shape(x0 + i * (res - 1) * spc / 8, y0 + j * (res - 1) * spc / 8, &cs);
+                        most = std::max(most, cs);
+                    }
+                if (most <= 0.0) {
+                    g->empty = true;
+                } else {
+                    g->h.resize(n), g->forest.resize(n), g->water.resize(n);
+                    for (int j = 0; j < res; ++j)
+                        for (int i = 0; i < res; ++i) {
+                            double cs;
+                            const size_t q = (size_t)j * res + i;
+                            g->h[q] = (float)T->sample(x0 + i * spc, y0 + j * spc, &cs);
+                            g->forest[q] = (float)cs;
+                            g->water[q] = (float)T->water(x0 + i * spc, y0 + j * spc);
+                        }
+                }
+                nat = g;
+            }
+            if (nat->empty) {
+                TreeResult r{gen, sig, x, y, {}, 0, 0, nat};
+                std::lock_guard lk(mx_);
+                treeDone_.push_back(std::move(r));
+                return;
+            }
+            std::vector<float> h = nat->h, forest = nat->forest;
+            const std::vector<float>& water = nat->water;
+            // The ground as drawn: the stamps, then the grading sites over them
+            // (as the terrain tiles have it); the woods cleared with them.
+            const std::vector<float>& natH = nat->h;
+            const std::vector<float>& natForest = nat->forest;
+            std::vector<float> prio(n, 1e30f);
+            for (const auto& sp : st) applyStamp(*sp, ew, h, forest, res, res, x0, y0, spc, &prio, true);
+            for (const auto& site : sites)
+                for (int j = 0; j < res; ++j)
+                    for (int i = 0; i < res; ++i) {
+                        float dz, woods;
+                        if (!site->sample(x0 + i * spc, y0 + j * spc, dz, woods)) continue;
+                        const size_t q = (size_t)j * res + i;
+                        h[q] = natH[q] + dz;
+                        forest[q] = natForest[q] * woods;
+                    }
+            // Woods cover (roads 2 m clear; placement keeps its own clearance round each trunk too).
+            const std::vector<float> cover = woodsCover(h, forest, water, res, x0, y0, spc, st, 2.0);
+            TreeResult r{gen, sig, x, y, trees.place(x, y, h, cover, res, x0, y0, spc, seed), 1e30f, -1e30f, natIn ? nullptr : nat};
+            for (const TreeInst& t : r.trees) r.zmin = std::min(r.zmin, t.z), r.zmax = std::max(r.zmax, t.z);
+            if (r.trees.empty()) r.zmin = r.zmax = 0;
+            std::lock_guard lk(mx_);
+            treeDone_.push_back(std::move(r));
+        });
+    }
+    treeWanted_ = (int)(want.size() - issued);
+    // This frame's cells.
+    std::vector<Trees::Cell> cells;
+    for (const auto& [k, c] : treeCells_)
+        if (c.slot >= 0 && c.count > 0)
+            cells.push_back({(double)(int32_t)(k >> 32) * kTreeCell, (double)(int32_t)(k & 0xffffffffu) * kTreeCell, c.zmin, c.zmax, c.slot, c.count});
+    trees.plan(cells, cam.xy, cam.z, (const double(*)[4])planes, wind);
+}
+
+void View3D::detailParams(float out[4]) const {
+    // The camera's position modulo kDetailPeriod (the ground textures' and
+    // noises' repeats divide it), which keeps float precision.
+    constexpr double kDetailPeriod = 4096.0;
+    out[0] = (float)(cam.xy.x - kDetailPeriod * std::floor(cam.xy.x / kDetailPeriod));
+    out[1] = (float)(cam.xy.y - kDetailPeriod * std::floor(cam.xy.y / kDetailPeriod));
+    out[2] = out[3] = 0.0f;
+}
+
+void View3D::prepare(SDL_GPUCommandBuffer* cmd) {
+    const double t = (double)SDL_GetTicks() / 1000.0;
+    grass.generate(cmd, heights_, nearest_, t);
+    flowers.generate(cmd, heights_, nearest_, t);
+    trees.generate(cmd, t);
+}
+
+void View3D::render(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass) {
+    FrameU fu{};
+    std::memcpy(fu.viewProj, viewProj_, sizeof(viewProj_));
+    fu.cam[2] = (float)cam.z;
+    fu.cam[3] = T_ ? (float)T_->waterLevel : 0.0f;
+    detailParams(fu.detail);
+    FragU fr{};
+    fr.sun[0] = kSun[0];
+    fr.sun[1] = kSun[1];
+    fr.sun[2] = kSun[2];
+    fr.fogColor[0] = kSky[0];
+    fr.fogColor[1] = kSky[1];
+    fr.fogColor[2] = kSky[2];
+    fr.ground[0] = groundTexture && grassDiff_ ? 1.0f : 0.0f;
+    fr.ground[1] = std::max(0.25f, groundTile), fr.ground[2] = std::max(1.0f, groundScaleFrom), fr.ground[3] = groundNormal;
+    std::memcpy(fr.groundMore, grassMean_, sizeof(fr.groundMore));
+    fr.groundMore[3] = std::max(0.0f, groundScaleRate);
+    {
+        const ScatterParams& gp = grass.p;
+        const double a = gp.windDirDeg * 3.14159265358979 / 180.0;
+        fr.wind[0] = (float)std::cos(a), fr.wind[1] = (float)std::sin(a), fr.wind[2] = gp.wind;
+        fr.wind[3] = (float)std::fmod((double)SDL_GetTicks() / 1000.0, 3600.0) * gp.windSpeed;  // (as scatter.comp has it)
+        fr.windMore[0] = gp.on ? gp.groundWind : 0.0f, fr.windMore[1] = std::max(1.0f, gp.groundWindTo), fr.windMore[2] = fr.windMore[3] = 0;
+        for (int k = 0; k < 3; ++k) fr.grassMul[k] = gp.colorMul[k];
+        fr.grassMul[3] = 0;
+        float det[4];
+        detailParams(det);
+        fr.camMod[0] = det[0], fr.camMod[1] = det[1], fr.camMod[2] = fr.camMod[3] = 0;
+    }
+    trees.canopyShape(fu.canopy);
+    trees.canopyColor(fr.canopyCol);
+    fr.canopyMore[0] = std::max(1.0f, trees.p.crownSize), fr.canopyMore[1] = std::clamp(trees.p.crownContrast, 0.0f, 1.0f);
+    fr.params[0] = (float)(1.0 / (viewDistance * 0.75));  // fog thickens toward the view distance
+    fr.params[2] = wireframe ? 1.0f : 0.0f;
+    fr.params[1] = fu.cam[3];
+    // Where the shader may cut the ground for a tunnel opening (a circle
+    // per portal, around the reach it tests: 6 m in front of the face to
+    // 25 m in); a node clear of all of them draws without the cut.
+    struct Cut { double x, y, r; };
+    std::vector<Cut> cuts;
+    {  // the portals nearest the camera
+        std::vector<std::pair<double, const Portal*>> near;
+        for (const Portal& p : portals_)
+            if (const double d = dist(p.c, cam.xy); d < 6000.0) near.push_back({d, &p});
+        std::sort(near.begin(), near.end(), [](auto& a, auto& b) { return a.first < b.first; });
+        const int np = std::min((int)near.size(), kMaxPortals);
+        for (int i = 0; i < np; ++i) {
+            const Portal& p = *near[i].second;
+            float* a = fr.portals[3 * i];
+            float* b = fr.portals[3 * i + 1];
+            float* c = fr.portals[3 * i + 2];
+            c[0] = (float)p.grade, c[1] = (float)p.bank, c[2] = c[3] = 0.0f;
+            a[0] = (float)(p.c.x - cam.xy.x), a[1] = (float)(p.c.y - cam.xy.y), a[2] = (float)(p.roof - cam.z), a[3] = (float)p.hw;
+            // The vault's shape (the shader reaches from a little in front of
+            // the face to well into the hill).
+            b[0] = (float)p.dir.x, b[1] = (float)p.dir.y, b[2] = (float)p.rise, b[3] = (float)p.wall;
+            cuts.push_back({p.c.x + p.dir.x * 9.5, p.c.y + p.dir.y * 9.5, std::hypot(15.5, p.hw) + 2.0});
+        }
+        fr.params[3] = (float)np;
+    }
+    SDL_PushGPUVertexUniformData(cmd, 0, &fu, sizeof(fu));
+    SDL_PushGPUFragmentUniformData(cmd, 0, &fr, sizeof(fr));
+
+    SDL_GPUTextureSamplerBinding hb{heights_, nearest_};
+    const SDL_GPUTextureSamplerBinding terrainTex[2] = {{heights_, nearest_}, {canopy_, nearest_}};
+    // One pass over the selected nodes with a grid mesh (whole node, or a
+    // quadrant of it); `cells` is the mesh's cells per node side; level 0
+    // may use a finer grid (fineCells, its buffers).
+    struct GridSet { int cells; SDL_GPUBuffer *wholeVB, *wholeIB; uint32_t wholeN; SDL_GPUBuffer *halfVB, *halfIB; uint32_t halfN; };
+    // cut: -1 every node, 0 those clear of the tunnel openings, 1 those touching one.
+    auto touchesCut = [&](const NodeDraw& nd) {
+        for (const Cut& c : cuts) {
+            const double dx = c.x - std::clamp(c.x, nd.ox, nd.ox + nd.size), dy = c.y - std::clamp(c.y, nd.oy, nd.oy + nd.size);
+            if (dx * dx + dy * dy < c.r * c.r) return true;
+        }
+        return false;
+    };
+    auto drawNodes = [&](bool waterPass, const GridSet& fine, const GridSet& coarse, int cut = -1) {
+        if (waterPass) SDL_BindGPUVertexSamplers(pass, 0, &hb, 1);
+        else SDL_BindGPUVertexSamplers(pass, 0, terrainTex, 2);  // (and the canopy's cover)
+        if (waterPass) SDL_BindGPUFragmentSamplers(pass, 0, &hb, 1);  // (the ground under each pixel)
+        const SDL_GPUBuffer* bound = nullptr;
+        int drawn = 0;
+        int64_t tris = 0;
+        for (const NodeDraw& nd : nodes_) {
+            if (waterPass && !nd.wet) continue;
+            if (cut >= 0 && touchesCut(nd) != (cut == 1)) continue;
+            const bool whole = nd.quadrant < 0;
+            const GridSet& G = nd.level == 0 ? fine : coarse;
+            const int cells = G.cells;
+            SDL_GPUBuffer *VB = whole ? G.wholeVB : G.halfVB, *IB = whole ? G.wholeIB : G.halfIB;
+            const uint32_t wholeN = G.wholeN, halfN = G.halfN;
+            if (bound != VB) {
+                SDL_GPUBufferBinding vb{VB, 0};
+                SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+                SDL_GPUBufferBinding ib{IB, 0};
+                SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                bound = VB;
+            }
+            const double R = range(nd.level);
+            NodeU nu{};
+            nu.node[0] = (float)(nd.ox - cam.xy.x);
+            nu.node[1] = (float)(nd.oy - cam.xy.y);
+            nu.node[2] = (float)nd.size;
+            nu.node[3] = (float)nd.layer;
+            nu.morph[0] = (float)(R * kMorphStart);
+            nu.morph[1] = (float)R;
+            nu.morph[2] = whole ? 0.0f : (float)((nd.quadrant & 1) * cells / 2);
+            nu.morph[3] = whole ? 0.0f : (float)((nd.quadrant >> 1) * cells / 2);
+            nu.grid[0] = (float)cells;
+            SDL_PushGPUVertexUniformData(cmd, 1, &nu, sizeof(nu));
+            SDL_DrawGPUIndexedPrimitives(pass, whole ? wholeN : halfN, 1, 0, 0, 0);
+            ++drawn;
+            tris += (whole ? wholeN : halfN) / 3;
+        }
+        (waterPass ? waterTris_ : terrainTris_) += tris;
+        if (waterPass) waterDrawn_ = drawn;
+    };
+    // The ground: nodes clear of the tunnel openings with the variant
+    // without the discard, then the rest.
+    terrainTris_ = 0;
+    const GridSet coarseG{kGrid, halfVB_, halfIB_, halfIndices_, quarterVB_, quarterIB_, quarterIndices_}, &fineG = coarseG;
+    auto bindGround = [&] {
+        if (grassDiff_ && grassNrm_ && repeat_ && repeatPlain_) {
+            SDL_GPUTextureSamplerBinding gt[3] = {{grassDiff_, repeat_}, {grassDiff_, repeatPlain_}, {grassNrm_, repeatPlain_}};
+            SDL_BindGPUFragmentSamplers(pass, 0, gt, 3);
+        }
+    };
+    const SDL_GPUTextureSamplerBinding coverTex[2] = {{cover_, clampLinear_}, {slope_, clampLinear_}};
+    if (wireframe || !terrainFastPipe_) {
+        SDL_BindGPUGraphicsPipeline(pass, wireframe && terrainWirePipe_ ? terrainWirePipe_ : terrainPipe_);
+        bindGround();
+        SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 2);
+        drawNodes(false, fineG, coarseG);
+    } else {
+        SDL_BindGPUGraphicsPipeline(pass, terrainFastPipe_);
+        bindGround();
+        SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 2);
+        drawNodes(false, fineG, coarseG, 0);
+        SDL_BindGPUGraphicsPipeline(pass, terrainPipe_);
+        bindGround();
+        SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 2);
+        drawNodes(false, fineG, coarseG, 1);
+    }
+
+    SDL_BindGPUGraphicsPipeline(pass, wireframe && roadWirePipe_ ? roadWirePipe_ : roadPipe_);
+    bindGround();  // (a dirt track's grass)
+    for (const Mesh* m : drawList_) {
+        ObjU ou{{(float)(m->ox - cam.xy.x), (float)(m->oy - cam.xy.y), (float)(-cam.z), 0}};
+        SDL_PushGPUVertexUniformData(cmd, 1, &ou, sizeof(ou));
+        SDL_GPUBufferBinding vb{m->vb, 0};
+        SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+        SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
+    }
+    // Grass (its own uniforms; the water's pipeline pushes its own again).
+    grass.draw(cmd, pass, viewProj_, kSun, kSky, fr.params[0], wireframe);
+    flowers.draw(cmd, pass, viewProj_, kSun, kSky, fr.params[0], wireframe);
+    trees.draw(cmd, pass, viewProj_, kSun, kSky, fr.params[0], wireframe);
+    SDL_PushGPUVertexUniformData(cmd, 0, &fu, sizeof(fu));
+    SDL_PushGPUFragmentUniformData(cmd, 0, &fr, sizeof(fr));
+    // The water last, see-through, over the ground and the roads (piers,
+    // abutments) already drawn; where it's under the ground the depth test
+    // throws it out before it's shaded.
+    waterDrawn_ = 0;
+    waterTris_ = 0;
+    if (drawWater) {
+        SDL_BindGPUGraphicsPipeline(pass, wireframe && waterWirePipe_ ? waterWirePipe_ : waterPipe_);
+        const GridSet w{kWaterMesh, waterVB_, waterIB_, waterIndices_, waterHalfVB_, waterHalfIB_, waterHalfIndices_};
+        drawNodes(true, w, w);
+    }
+}
+
+}  // namespace rg

@@ -1,0 +1,236 @@
+#pragma once
+// 3D view: CDLOD terrain plus road meshes built from the generated roads.
+//
+// Terrain (CDLOD, Strugar 2010): a quadtree over the world. Every selected
+// node is drawn with the same 32x32 grid mesh, its heights read in the vertex
+// shader from a small per-node height tile (computed on the workers, stored
+// in one texture array). Detail level i is used out to range R_i = 4 * size_i
+// from the camera; over the last 30% of a range vertices morph onto the next
+// coarser grid, so levels meet without cracks or popping.
+//
+// Roads: one mesh per road (lanes, shoulders, medians, markings, bridge decks,
+// parapets and piers) built from its cross-section and profile, plus paved
+// intersection pads. Meshes are rebuilt when a road changes (aux lanes added,
+// stem cut back, decks extended).
+//
+// Everything is drawn camera-relative (positions as offsets from the camera,
+// computed in double), with reversed-Z and an infinite far plane.
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#include "earthworks.hpp"
+#include "gores.hpp"
+#include "gpu.hpp"
+#include "scatter.hpp"
+#include "trees.hpp"
+#include "intersections.hpp"
+#include "noise.hpp"
+#include "router.hpp"
+#include "workers.hpp"
+
+namespace rg {
+
+struct Camera3D {
+    V2 xy;
+    double z = 300;
+    double yaw = 0, pitch = 0;  // radians; yaw 0 = east, pitch + = up
+    double fovY = 60.0 * M_PI / 180.0;
+};
+
+class View3D {
+public:
+    bool init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount samples);
+    void shutdown();
+    void reset(bool terrain = true);  // world changed: drop road meshes (and terrain tiles)
+
+    struct RoadRef { uint64_t key; const Road* road; };
+    // Main thread, once per frame, before Gpu::flushUploads.
+    void update(const Terrain& T, Workers& workers, uint64_t frame, double aspect, const std::vector<RoadRef>& roads,
+                const std::vector<Intersection>& intersections);
+    // After Gpu::flushUploads, before the render pass: compute work (grass).
+    void prepare(SDL_GPUCommandBuffer* cmd);
+    // Inside a render pass with a depth target (cleared to 0: reversed-Z).
+    void render(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass);
+
+    Scatter grass;    // grass tufts (scatter.hpp); its tuning in grass.p
+    Scatter flowers;  // wildflowers, the same system; on the grass mask
+    Trees trees;      // the woods' trees (trees.hpp); placed per 128 m cell on the workers
+
+    using Earthworks = rg::Earthworks;
+    Earthworks earthworks;
+
+    Camera3D cam;
+    double viewDistance = 40000;   // terrain (m): about as far as haze lets you see on a clear day
+    // The grass ground texture (assets/textures/grass) on grassy ground.
+    bool groundTexture = true;
+    float groundTile = 4.0f;        // m a repeat (kept a divisor of 4096: no seam where the camera's offset wraps)
+    float groundScaleFrom = 16.0f;  // the repeat grows from this distance (m) ...
+    float groundScaleRate = 0.85f;  // ... doubling per this many doublings of distance (1: the same texels a pixel at any distance)
+    float groundNormal = 1.0f;      // normal map strength
+    bool wireframe = false;        // everything (terrain, water, roads, bridges) as wireframe (F)
+    bool drawWater = true;         // the water pass (off: the lake and sea beds show; for timing it)
+    double roadDistance = 12000;  // road meshes (m)
+    int pendingTiles() const { return tilesInflight_ + (int)tilesWanted_ + sitesInflight_ + stampsInflight_ + (stampsDirty_ ? 1 : 0) + treeInflight_ + treeWanted_; }
+    int gradingSites() const { return (int)sites_.size(); }
+    int pendingMeshes() const { return meshesWanted_; }
+    int drawnNodes() const { return (int)nodes_.size(); }
+    int drawnWaterNodes() const { return waterDrawn_; }
+    // Triangles drawn last frame: terrain (ground) and water.
+    int64_t terrainTriangles() const { return terrainTris_; }
+    int64_t waterTriangles() const { return waterTris_; }
+    int drawnRoads() const { return roadsDrawn_; }
+    // Drawn this frame: roads (surfaces, earthworks, junctions, tunnels) and
+    // bridges (with their abutments).
+    int64_t roadTriangles() const { return roadTris_; }
+    int64_t bridgeTriangles() const { return bridgeTris_; }
+
+private:
+    // --- terrain
+    struct TileKey {
+        int level;
+        int64_t x, y;
+        bool operator==(const TileKey&) const = default;
+    };
+    struct TileKeyHash { size_t operator()(const TileKey& k) const; };
+    struct Tile { int layer = -1; float zmin = 0, zmax = 0; uint64_t lastUsed = 0; bool stale = false; bool wet = false; };
+    // Earthworks (earthworks.hpp): one stamp per road / junction pad, and
+    // grading sites solved over junctions and interchanges. Immutable once
+    // made, so worker jobs can hold on to them.
+    std::unordered_map<uint64_t, std::shared_ptr<const Stamp>> stamps_;
+    void setStamp(uint64_t key, std::shared_ptr<Stamp> st);
+    void markStale(const Box& b);
+    void replanSites();
+    struct SiteState { Box box; std::shared_ptr<const Site> site; };
+    std::unordered_map<uint64_t, SiteState> sites_;  // by plan signature
+    std::vector<std::pair<uint64_t, std::shared_ptr<const Site>>> sitesDone_;  // from the workers (under mx_)
+    int sitesInflight_ = 0;
+    bool stampsDirty_ = false;
+    // Stamps computed on the workers (a road's or a pad's, from copies), its
+    // mesh built on the frame once its stamp is in. Per key: the signature
+    // it's for, and the stamp once done. stampGen_ changes on every reset.
+    struct StampJob { uint64_t sig = 0; std::shared_ptr<Stamp> st; bool done = false; uint64_t frame = 0; };
+    struct StampDone { uint64_t key, gen, sig; std::shared_ptr<Stamp> st; };
+    std::unordered_map<uint64_t, StampJob> stampJobs_;
+    // A road's meshes: built whole at a detail (0 full, 1, 2 far), then cut
+    // into 512 m world cells (by each triangle's centre), each cell drawn at
+    // the detail for its distance. Per road: the stamp its meshes are built
+    // on, and per detail the signature built and the cells it filled.
+    static constexpr double kRoadCell = 512.0;
+    struct RoadLod {
+        uint64_t stampSig = 0, builtSig[3] = {0, 0, 0}, lastSeen = 0;
+        std::shared_ptr<Stamp> st;
+        std::vector<uint64_t> cells[3];
+    };
+    std::unordered_map<uint64_t, RoadLod> roadLods_;
+    std::vector<StampDone> stampDone_;  // (under mx_)
+    int stampsInflight_ = 0;
+    uint64_t stampGen_ = 1;
+    std::vector<Gore> gores_;  // ramp gores, for the road meshes
+    uint64_t goresSig_ = 0;
+    // Tunnel portals: the terrain isn't drawn in front of and just inside
+    // each, below the tube's roof (the opening). Face centre, direction into
+    // the tunnel, roof height, half width.
+    struct Portal { V2 c, dir; double roof, hw, rise, wall, grade, bank; };  // roof: the crown; grade into the tunnel, bank: rise per m to its left
+    std::vector<Portal> portals_;
+    uint64_t stampSerial_ = 0, lastPlan_ = 0;
+    struct TileResult { uint64_t gen; TileKey key; std::vector<float> h, forest, water; float zmin, zmax; bool wet; std::vector<uint8_t> grass, canopy, cover; std::vector<uint16_t> slope; };
+    struct NodeDraw { TileKey key; int layer; double ox, oy, size; int level; int quadrant; bool wet; };  // quadrant -1 = whole
+
+    bool selectNode(int level, int64_t x, int64_t y, const double planes[6][4]);
+    const Tile* tile(int level, int64_t x, int64_t y);  // resident tile, or null (and requests it)
+    double nodeSize(int level) const;
+    double range(int level) const { return 4.0 * nodeSize(level); }
+
+    // --- roads
+    struct Mesh {
+        SDL_GPUBuffer* vb = nullptr;
+        uint32_t count = 0;
+        double ox = 0, oy = 0;
+        Box bounds;
+        double zmin = 0, zmax = 0;
+        uint64_t sig = 0, lastSeen = 0;
+        uint32_t bridgeTris = 0;  // of count / 3: bridges' (abutments; the rest is road)
+    };
+    struct Vtx { float x, y, z; uint32_t c; };
+
+    Gpu* gpu_ = nullptr;
+    SDL_GPUGraphicsPipeline* terrainFastPipe_ = nullptr;  // (nodes with no tunnel opening: no discard)
+    SDL_GPUGraphicsPipeline *terrainPipe_ = nullptr, *terrainWirePipe_ = nullptr, *roadPipe_ = nullptr, *roadWirePipe_ = nullptr;
+    SDL_GPUGraphicsPipeline *waterPipe_ = nullptr, *waterWirePipe_ = nullptr;
+    SDL_GPUSampler* nearest_ = nullptr;
+    SDL_GPUTexture *grassDiff_ = nullptr, *grassNrm_ = nullptr;  // the ground textures (mipmapped)
+    SDL_GPUSampler* repeat_ = nullptr;                             // trilinear, anisotropic (4x), wrapping: the ground's colour
+    SDL_GPUSampler* repeatPlain_ = nullptr;                        // trilinear, wrapping: its variation, normals
+    float grassMean_[4] = {0.5f, 0.5f, 0.5f, 1};                   // the diffuse texture's mean colour
+    bool loadGroundTextures();
+    SDL_GPUTexture* heights_ = nullptr;  // RGBA32F array (height, forest, detail mask, water surface), one layer per tile
+    SDL_GPUTexture* canopy_ = nullptr;   // R8 array beside it: the woods' cover for trees (woodsCover), for the canopy shell
+    SDL_GPUTexture* slope_ = nullptr;    // RG16F array, kTileRes^2 a tile: the ground's slope per height sample (terrain.frag's normals)
+    SDL_GPUTexture* cover_ = nullptr;    // R8 array, kCoverRes^2 a tile: the same, fine (woodsCoverFine), for the canopy's colour
+    SDL_GPUSampler* clampLinear_ = nullptr;
+    // Terrain grids: 64 cells per node side on the finest level (its detail
+    // relief needs 1 m), 32 on the rest (one cell per height sample), and
+    // their quadrants (32, 16).
+    SDL_GPUBuffer *halfVB_ = nullptr, *halfIB_ = nullptr, *quarterVB_ = nullptr, *quarterIB_ = nullptr;
+    uint32_t halfIndices_ = 0, quarterIndices_ = 0;
+    // The water's grid: coarser (flat water needs few triangles; the depth
+    // test against the ground draws the shoreline).
+    SDL_GPUBuffer *waterVB_ = nullptr, *waterIB_ = nullptr, *waterHalfVB_ = nullptr, *waterHalfIB_ = nullptr;
+    uint32_t waterIndices_ = 0, waterHalfIndices_ = 0;
+    int waterDrawn_ = 0;
+    int64_t terrainTris_ = 0, waterTris_ = 0;
+
+    const Terrain* T_ = nullptr;
+    Workers* workers_ = nullptr;
+    uint64_t frame_ = 0, gen_ = 1;
+    std::unordered_map<TileKey, Tile, TileKeyHash> tiles_;
+    std::vector<int> freeLayers_;
+    std::vector<TileKey> want_;
+    size_t tilesWanted_ = 0;
+    int tilesInflight_ = 0;
+    std::unordered_map<TileKey, bool, TileKeyHash> requested_;
+    std::mutex mx_;
+    std::vector<TileResult> done_;
+    std::vector<NodeDraw> nodes_;
+
+    std::unordered_map<uint64_t, Mesh> meshes_;
+    // Each road's signature (what its meshes are built from), kept while a
+    // cheap fingerprint of it holds: hashing a whole cross-section for every
+    // road every frame cost most of the frame. Fully redone every 32 frames
+    // anyway, in case something changed that the fingerprint misses.
+    struct SigCache { uint64_t fp = 0, sig = 0, checked = 0, used = 0; };
+    std::unordered_map<const Road*, SigCache> sigs_;
+    uint64_t roadSig(const Road& r);
+    std::vector<const Mesh*> drawList_;
+    int meshesWanted_ = 0, roadsDrawn_ = 0;
+    int64_t roadTris_ = 0, bridgeTris_ = 0;  // drawn this frame
+
+    // --- trees: placement cells (kTreeCell) round the camera, each in a slot
+    // of the trees' GPU buffer; redone when the ground under them changes
+    // (stamps, sites) or the placement parameters do.
+    struct TreeCell { int slot = -1; uint32_t count = 0; float zmin = 0, zmax = 0; bool stale = false; };
+    // A cell's natural ground (before earthworks), kept so a redo (a stamp
+    // landing near it) only applies the earthworks again; empty: no woods
+    // anywhere near it (from the cheap woods field), nothing sampled.
+    struct TreeNat { std::vector<float> h, forest, water; bool empty = false; };
+    struct TreeResult { uint64_t gen, sig; int64_t x, y; std::vector<TreeInst> trees; float zmin, zmax; std::shared_ptr<const TreeNat> nat; };
+    static uint64_t treeKey(int64_t x, int64_t y) { return (uint64_t)(uint32_t)x << 32 | (uint32_t)y; }
+    std::unordered_map<uint64_t, TreeCell> treeCells_;
+    std::unordered_map<uint64_t, std::shared_ptr<const TreeNat>> treeNat_;
+    std::unordered_map<uint64_t, bool> treeRequested_;  // in flight (true: something changed under it meanwhile)
+    std::vector<int> treeFreeSlots_;
+    std::vector<TreeResult> treeDone_;  // from the workers (under mx_)
+    int treeInflight_ = 0, treeWanted_ = 0;
+    uint64_t treeSig_ = 0;
+    void markTreesStale(const Box& b);
+    void updateTrees(const double planes[6][4], const float wind[4]);
+
+    float viewProj_[16] = {};
+    // The detail relief's parameters this frame (camera xy mod its period, amplitude, range).
+    void detailParams(float out[4]) const;
+};
+
+}  // namespace rg

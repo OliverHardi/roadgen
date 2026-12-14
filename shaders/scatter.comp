@@ -1,0 +1,241 @@
+#version 450
+// One scatter type's plants for this frame (grass tufts, wildflowers, ...:
+// instances of its mesh, at three levels of detail): one thread per candidate of a
+// chunk (16 m square of a level-0 terrain node). Candidates are a
+// low-discrepancy sequence over the chunk, so any first N of them cover it
+// evenly: density falls off with distance by keeping fewer (those near the
+// cut-off shrink away, no popping; the rest grow to keep the cover). Each
+// kept tuft is placed on the ground exactly as the terrain mesh draws it
+// (the tile's heights, the mesh's triangles), culled
+// against the view, and appended to its list (full, low or lower mesh by
+// distance), whose counter is an indexed indirect draw's instance count.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2DArray uHeights;  // (height, forest, detail mask, water), per tile
+layout(set = 0, binding = 1) uniform sampler2DArray uMask;     // where grass grows (0..1), level-0 tiles, 0.5 m
+struct Chunk {
+    vec4 a;   // origin - camera (xy), tile layer, the most of the full density it keeps anywhere
+    vec4 b;   // origin within its node (m, xy), -, -
+    ivec4 c;  // chunk cell (world, xy), candidates, -
+};
+layout(std430, set = 0, binding = 2) readonly buffer Chunks { Chunk chunks[]; };
+// Everything per tuft the vertex shader needs, worked out here once:
+// p: base - camera, height scale; q: footprint (cos, sin of its turn, times
+// its scale), its top's push by the wind (m); c: colour, petal colour
+// (palette index + brightness, 0..1, in the fraction).
+struct Inst { vec4 p; vec4 q; vec4 c; };
+layout(std430, set = 1, binding = 0) buffer Insts { Inst insts[]; };  // near list, then far list
+// Per list an indexed indirect draw: indices, instances, first index, vertex offset, first instance.
+layout(std430, set = 1, binding = 1) buffer Args { uint args[]; };
+layout(set = 2, binding = 0) uniform U {
+    vec4 uPlanes[5];  // frustum (camera-relative; inside when >= 0)
+    vec4 uCam;        // 0, 0, camera z, time (s)
+    vec4 uDetail;     // camera xy mod 4096, -, -
+    vec4 uKeep;       // full density out to, gone by (m), tufts per m2, chunk size
+    vec4 uShape;      // height scale (of the mesh), height variation (0..1), footprint scale, patchiness (0..1)
+    vec4 uLook;       // dry patches (0..1), most a thinned tuft grows by, mesh height (m), mesh radius (m)
+    vec4 uLod;        // full mesh out to (m), low mesh out to (m), size noise (0..1), its scale (m)
+    uvec4 uCap;       // capacity per list: full, low, lower mesh
+    vec4 uWind;       // direction (xy), strength, speed
+    vec4 uColor;      // terrain colour match, brightness variation, brightness, saturation
+    vec4 uBase;       // base colour (rgb), ground texture match
+    vec4 uDryCol;     // dry colour (rgb), hue variation
+    vec4 uTexMean;    // the ground texture's mean colour (rgb), edge decay (0..1)
+    vec4 uMul;        // overall colour multiplier (rgb), -
+    vec4 uClump;      // clump size (m), cover (0..1; 1: no clumps), colour clumping (0..1), petal colours used
+};
+
+const float TN = 32.0;  // height samples per node side (2 m)
+const int B = 2;        // tile border (samples)
+
+vec4 T(ivec2 t, int layer) { return texelFetch(uHeights, ivec3(clamp(t, ivec2(-B), ivec2(int(TN) + B)) + B, layer), 0); }
+vec4 S(vec2 t, int layer) {
+    vec2 f = floor(t), w = t - f;
+    ivec2 i = ivec2(f);
+    return mix(mix(T(i, layer), T(i + ivec2(1, 0), layer), w.x), mix(T(i + ivec2(0, 1), layer), T(i + ivec2(1, 1), layer), w.x), w.y);
+}
+
+// Value noise, periodic every 4096 m (so the camera's position modulo 4096 can be used).
+float hash(vec2 c, float period) {
+    c = mod(c, period);
+    return fract(sin(dot(c, vec2(127.1, 311.7))) * 43758.5453) * 2.0 - 1.0;
+}
+float vnoise(vec2 p, float cell) {
+    vec2 q = p / cell, c = floor(q), f = q - c;
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float period = 4096.0 / cell;
+    float a = hash(c, period), b = hash(c + vec2(1, 0), period), d = hash(c + vec2(0, 1), period), e = hash(c + vec2(1, 1), period);
+    return mix(mix(a, b, u.x), mix(d, e, u.x), u.y);
+}
+// The grass cover's edge broken up by noise (as terrain.frag has it): from
+// the cover (0..1) to how grassy the ground is at w.
+float grassEdge(float c, vec2 w) {
+    if (c <= 0.0) return 0.0;
+    float n = 0.6 * vnoise(w + vec2(211.0, 37.0), 3.0) + 0.4 * vnoise(w + vec2(59.0, 401.0), 1.2);
+    return smoothstep(0.0, 1.0, c * 1.3 - 0.15 + 0.3 * n) * smoothstep(0.0, 0.08, c);
+}
+
+// The terrain mesh's vertex at g (in height samples, 2 m apart, within the
+// node): its height as terrain.vert computes it.
+float vertexZ(vec2 g, vec2 nodeRel, int layer) { return S(g, layer).r; }
+
+uint pcg(uint v) {
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+float rnd(inout uint s) { s = pcg(s); return float(s >> 8) * (1.0 / 16777216.0); }
+
+// The terrain's colour by height (as terrain.frag has it).
+vec3 ramp(float h) {
+    const float H[7] = float[](0.0, 150.0, 400.0, 800.0, 1300.0, 1800.0, 2300.0);
+    const vec3 C[7] = vec3[](vec3(104, 148, 88), vec3(128, 164, 94), vec3(168, 174, 116), vec3(166, 142, 102),
+                             vec3(140, 122, 106), vec3(162, 157, 152), vec3(240, 240, 240));
+    if (h <= H[0]) return C[0] / 255.0;
+    for (int i = 1; i < 7; ++i)
+        if (h <= H[i]) return mix(C[i - 1], C[i], (h - H[i - 1]) / (H[i] - H[i - 1])) / 255.0;
+    return C[6] / 255.0;
+}
+
+// How much of the full density a point at d keeps.
+float keep(float d) {
+    float k = min(1.0, (uKeep.x / max(d, 1.0)) * (uKeep.x / max(d, 1.0)));
+    return k * (1.0 - smoothstep(0.7 * uKeep.y, uKeep.y, d));
+}
+
+void main() {
+    Chunk ch = chunks[gl_WorkGroupID.y];
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(ch.c.z)) return;
+    int layer = int(ch.a.z);
+    uint seed = pcg(uint(ch.c.x) * 73856093u ^ uint(ch.c.y) * 19349663u);
+    // Candidate idx: R2 sequence from a per-chunk offset.
+    vec2 off = vec2(float(seed & 0xffffu), float(seed >> 16)) * (1.0 / 65536.0);
+    vec2 p = fract(off + float(idx) * vec2(0.7548776662466927, 0.5698402909980532)) * uKeep.w;
+    vec2 rel = ch.a.xy + p;
+    float u = (float(idx) + 0.5) / float(ch.c.z);  // its place in the order (0: first kept)
+
+    // Thinned with (horizontal) distance.
+    float d = length(rel);
+    float kd = keep(d) / max(ch.a.w, 1e-4);
+    if (u >= kd) return;
+    float fade = clamp((kd - u) / (0.15 * kd), 0.0, 1.0);
+    uint s = seed ^ (idx * 2654435761u);
+
+    // Where grass grows (the mask, bilinear over its 0.5 m texels).
+    vec2 local = ch.b.xy + p;  // within the node (m)
+    vec2 mt = local * 2.0 - 0.5;
+    vec2 mf = floor(mt), mw = mt - mf;
+    ivec2 mi = ivec2(mf);
+    float m00 = texelFetch(uMask, ivec3(clamp(mi, ivec2(0), ivec2(127)), layer), 0).r;
+    float m10 = texelFetch(uMask, ivec3(clamp(mi + ivec2(1, 0), ivec2(0), ivec2(127)), layer), 0).r;
+    float m01 = texelFetch(uMask, ivec3(clamp(mi + ivec2(0, 1), ivec2(0), ivec2(127)), layer), 0).r;
+    float m11 = texelFetch(uMask, ivec3(clamp(mi + ivec2(1, 1), ivec2(0), ivec2(127)), layer), 0).r;
+    float mask = mix(mix(m00, m10, mw.x), mix(m01, m11, mw.x), mw.y);
+    if (mask <= 0.01) return;
+
+    // Patches: meadows and thinner, shorter grass.
+    vec2 w = uDetail.xy + rel;
+    // How grassy the ground is here (the same edge as the ground texture's),
+    // thinner under the woods.
+    float e = grassEdge(mask, w);
+    if (e <= 0.01) return;
+    vec2 hf = S(local * 0.5, layer).rg;
+    float woods = clamp(hf.y, 0.0, 1.0) * (1.0 - smoothstep(1300.0, 1900.0, hf.x));
+    float meadow = 0.6 * vnoise(w, 32.0) + 0.4 * vnoise(w, 8.0);
+    float lush = smoothstep(-0.45, 0.35, meadow);
+    float dens = e * (1.0 - 0.45 * woods) * mix(1.0, 0.25 + 0.75 * lush, uShape.w);
+    // Clumps (drifts): a share of the ground, by noise.
+    float clump = 1.0;
+    if (uClump.y < 0.999) {
+        float cn = 0.7 * vnoise(w + vec2(391.0, 77.0), uClump.x) + 0.3 * vnoise(w + vec2(13.0, 541.0), uClump.x * 0.4);
+        float t = mix(0.55, -0.55, uClump.y);
+        clump = smoothstep(t - 0.12, t + 0.12, cn);
+        dens *= clump;
+    }
+    float r0 = rnd(s);
+    if (r0 >= dens) return;
+    float edge = clamp((dens - r0) * 5.0, 0.0, 1.0);  // thinning out toward the mask's edge: shorter
+
+    // Size: varied, shorter in thin patches and at the mask's edge; thinned
+    // out with distance, the rest grow (wider more than taller) to keep the cover.
+    float sh = uShape.x * (1.0 + uShape.y * (2.0 * rnd(s) - 1.0));
+    sh *= mix(1.0, mix(0.6, 1.15, lush), uShape.w) * mix(0.05, 1.0, smoothstep(0.0, 0.8, e)) * mix(0.6, 1.0, edge) * mix(0.75, 1.0, clump) * fade;
+    // ... and by noise: patches of taller and shorter grass (height more than width).
+    float sn = 0.65 * vnoise(w + vec2(57.0, 211.0), uLod.w) + 0.35 * vnoise(w + vec2(17.0, 93.0), uLod.w * 0.37);
+    float sz = max(0.15, 1.0 + uLod.z * sn);
+    float grow = clamp(inversesqrt(max(keep(d), 1e-3)), 1.0, uLook.y);
+    float sw = uShape.z * (0.85 + 0.3 * rnd(s)) * grow;  // (fading out: shorter only, not narrower)
+    sh *= sqrt(grow) * sz;
+    sw *= sqrt(sz);
+    float h = sh * uLook.z;
+    if (h < 0.02) return;
+
+    // In view? (a sphere round it, on the ground roughly: the tile's height
+    // there; exactly once it's in)
+    vec2 nodeRel = ch.a.xy - ch.b.xy;
+    float zr = S(local * 0.5, layer).r - uCam.z;
+    float rad = 0.5 * h + sw * uLook.w + 0.1;
+    vec3 c = vec3(rel, zr + 0.5 * h);
+    for (int k = 0; k < 5; ++k)
+        if (dot(uPlanes[k].xyz, c) + uPlanes[k].w < -rad * length(uPlanes[k].xyz)) return;
+
+    // On the ground: the mesh's triangle under it (2 m cells, split a-d).
+    vec2 g0 = floor(local * 0.5), f = local * 0.5 - g0;
+    float ha = vertexZ(g0, nodeRel, layer), hd = vertexZ(g0 + vec2(1, 1), nodeRel, layer);
+    float z;
+    if (f.x >= f.y) {
+        float hb = vertexZ(g0 + vec2(1, 0), nodeRel, layer);
+        z = ha + f.x * (hb - ha) + f.y * (hd - hb);
+    } else {
+        float hc = vertexZ(g0 + vec2(0, 1), nodeRel, layer);
+        z = ha + f.y * (hc - ha) + f.x * (hd - hc);
+    }
+    vec3 base = vec3(rel, z - uCam.z);
+
+    float yaw = rnd(s) * 6.2831853;
+    float dry = uLook.x * smoothstep(0.05, 0.65, vnoise(w + vec2(731.0, 113.0), 64.0) * 0.8 + 0.2 * vnoise(w, 4.0));
+    float r = rnd(s);
+    uint list = d < uLod.x ? 0u : d < uLod.y ? 1u : 2u;
+
+    // Wind: gusts rolling across the field, a flutter of its own; the push at its top (m).
+    vec2 wd = uWind.xy;
+    float time = uCam.w * uWind.w;
+    float gust = 0.5 + 0.5 * sin(dot(w, wd) * 0.09 - time * 1.7 + 1.3 * sin(dot(w, vec2(-wd.y, wd.x)) * 0.05 + time * 0.3));
+    gust *= gust;
+    float flutter = sin(time * (2.5 + 2.0 * r) + r * 40.0) * 0.08;
+    vec2 push = (wd * (0.25 + 0.75 * gust) * (0.7 + 0.6 * r) + vec2(-wd.y, wd.x) * flutter) * uWind.z * h;
+
+    // Colour: the base colour toward the terrain palette's colour here and
+    // the ground texture's; drier in patches; varied per tuft (brightness,
+    // hue); saturation; brightness.
+    vec3 col = mix(uBase.rgb, ramp(z + uCam.z) * 0.85, uColor.x);
+    col = mix(col, uTexMean.rgb, uBase.w);
+    col = mix(col, uDryCol.rgb, dry);
+    float r2 = fract(r * 7.31 + 0.17);
+    col *= mix(vec3(1.0), r2 < 0.5 ? vec3(1.10, 1.04, 0.80) : vec3(0.88, 1.0, 1.10), uDryCol.w * abs(2.0 * r2 - 1.0));
+    col *= 1.0 + uColor.y * (2.0 * r - 1.0);
+    col = mix(vec3(dot(col, vec3(0.299, 0.587, 0.114))), col, uColor.w);
+    col = max(col, vec3(0.0)) * uColor.z * uMul.rgb;
+    // Toward the edge of the grass: decayed, toward the dry colour and the
+    // bare ground's own (the terrain's land colour there), after the
+    // multiplier (the bare ground doesn't take it).
+    float decay = uTexMean.w * (1.0 - smoothstep(0.1, 0.9, e));
+    col = mix(col, mix(uDryCol.rgb * 0.85, ramp(z + uCam.z) * 0.85, 0.6), decay);
+
+    // Petal colour: the clump's (by a coarser noise) or, the rest, any of the palette.
+    float nc = uClump.w;
+    float ci = floor(clamp(0.5 + 0.9 * vnoise(w + vec2(97.0, 313.0), uClump.x * 1.5), 0.0, 0.999) * nc);
+    if (rnd(s) >= uClump.z) ci = floor(rnd(s) * nc * 0.999);
+    float petal = ci + 0.01 + 0.98 * rnd(s);
+
+    // Appended; past the capacity taken back (so the count ends at it).
+    uint slot = atomicAdd(args[list * 5u + 1u], 1u);
+    if (slot >= uCap[list]) {
+        atomicAdd(args[list * 5u + 1u], 0xffffffffu);
+        return;
+    }
+    uint first = 0u;
+    for (uint b = 0u; b < list; ++b) first += uCap[b];
+    insts[first + slot] = Inst(vec4(base, sh), vec4(vec2(cos(yaw), sin(yaw)) * sw, push), vec4(col, petal));
+}

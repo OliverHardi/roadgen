@@ -1,0 +1,23 @@
+# Blender 5.3.1 MTL File: 'foliage.blend'
+# www.blender.org
+
+newmtl Material.001
+Ns 722.500000
+Ka 1.000000 1.000000 1.000000
+Ks 0.500000 0.500000 0.500000
+Ke 0.000000 0.000000 0.000000
+Ni 1.500000
+illum 2
+map_Kd /Users/oliver/Downloads/Stylized Olive Branch Sprite.png
+map_d /Users/oliver/Downloads/Stylized Olive Branch Sprite.png
+map_Bump -bm 1.000000 /Users/oliver/Downloads/Gemini_Generated_Image_7kha4x7kha4x7kha.png
+
+newmtl bark
+Ns 250.000000
+Ka 1.000000 1.000000 1.000000
+Kd 0.800000 0.800000 0.800000
+Ks 0.500000 0.500000 0.500000
+Ke 0.000000 0.000000 0.000000
+Ni 1.500000
+d 1.000000
+illum 2
