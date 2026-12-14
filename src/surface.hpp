@@ -18,6 +18,10 @@ Sta staAt(const Road& r, double s);
 
 enum class Paint : uint8_t { Asphalt, Shoulder, GrassMedian, PavedMedian };
 
+// Broken lines (lane lines, a two-lane road's centre line): the US standard,
+// 10 ft dashes 30 ft apart (MUTCD 3A.06), on a fixed pattern along the road.
+constexpr double kDashOn = 3.048, kDashPeriod = 12.192;
+
 // Paint: centre polylines, each a solid stretch or a single dash.
 struct PaintLine {
     bool yellow = false;

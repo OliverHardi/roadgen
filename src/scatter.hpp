@@ -2,7 +2,7 @@
 // Scatter: small meshes strewn over the ground, made on the GPU every frame.
 // Each Scatter is one type (grass tufts, wildflowers, ...): its parameters
 // (ScatterParams, its kind's defaults), its mesh at three levels of detail
-// (assets/<mesh>.obj, <mesh>_low.obj, <mesh>_lower.obj; their materials
+// (assets/foliage/<mesh>.obj, <mesh>_low.obj, <mesh>_lower.obj; their materials
 // name the parts coloured apart: "petal", "centre", anything else the
 // type's own colour), its instance lists and draws. The compute shader, the
 // draw pipeline and the grass mask are the same for all (the first type

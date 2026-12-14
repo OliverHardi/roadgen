@@ -682,6 +682,7 @@ Road routeOnce(const Params& P, const Terrain& T, const RouteRequest& rq, double
                                      : AlignmentStyle{S.designSpeed, S.minRadius, S.preferredRadius, S.spiralRatio,
                                                       S.maxSpiral, S.piTolerance, S.emax, e.roadClass == kCountry};  // switchbacks: country roads only
     road.align = fitAlignment(raw, as, lockStart, lockEnd);
+    road.designSpeed = (float)as.designSpeed;
     const double alen = road.align.length;
     const size_t n = std::max<size_t>(2, (size_t)std::ceil(alen / P.sampleStep) + 1);
     road.step = alen / (n - 1);

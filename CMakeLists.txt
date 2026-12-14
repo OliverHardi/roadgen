@@ -72,6 +72,8 @@ add_executable(roadgen
   src/gpu.cpp
   src/gfx.cpp
   src/view3d.cpp
+  src/poles.cpp
+  src/signs.cpp
   src/scatter.cpp
   src/trees.cpp
   src/bridges.cpp
@@ -99,3 +101,9 @@ enable_testing()
 add_test(NAME alignment COMMAND alignment_test)
 add_executable(profile_test tests/profile_test.cpp src/profile.cpp)
 add_test(NAME profile COMMAND profile_test)
+
+# The road signs' texture (assets/signs/atlas.png, .txt) from the MUTCD
+# images there: run it after changing which signs are used.
+add_executable(sign_atlas tools/sign_atlas.cpp)
+target_include_directories(sign_atlas PRIVATE ${stb_SOURCE_DIR})
+target_compile_definitions(sign_atlas PRIVATE RG_ASSET_DIR="${CMAKE_SOURCE_DIR}/assets")

@@ -3,3 +3,7 @@ build/
 .DS_Store
 /1
 *.bmp
+# MUTCD source images (large): only the packed atlas is used (tools/sign_atlas.cpp)
+/assets/signs/*
+!/assets/signs/atlas.png
+!/assets/signs/atlas.txt

@@ -110,6 +110,8 @@ std::vector<uint8_t> grassMask(const std::vector<float>& h, const std::vector<fl
                     const double t = std::clamp(dot(p - c, e) / std::max(1e-9, dot(e, e)), 0.0, 1.0);
                     d2 = std::min(d2, dist2(p, c + e * t));
                 }
+                if (in && islandInner(st) > kIslandGrass + 1.0)  // a roundabout's island: grass inside its apron
+                    return 1.0 - smooth(islandInner(st) - kIslandGrass - kEase, islandInner(st) - kIslandGrass, dist(p, st.padPos));
                 return in ? 0.0 : smooth(r, r + kEase, std::sqrt(d2));
             });
             continue;
@@ -126,9 +128,23 @@ std::vector<uint8_t> grassMask(const std::vector<float>& h, const std::vector<fl
             if (!b.overlaps(tileBox)) continue;
             const V2 e = pc - pa;
             const double ee = std::max(1e-9, dot(e, e));
-            const bool grassy = a.grassMedian > 0 || c.grassMedian > 0 || a.dirt > 0 || c.dirt > 0;
+            // (Not by a tunnel: its median is a concrete floor from kTunnelFloorAhead m out.)
+            bool byTunnel = false;
+            for (size_t j = i > 0 ? i - 1 : 0, ahead = 0; j < g.size() && !byTunnel; ++j) {
+                if (j > i + 1) ahead += (size_t)std::lround(std::hypot(g[j].x - g[j - 1].x, g[j].y - g[j - 1].y));
+                if (ahead > kTunnelFloorAhead + 2.0) break;
+                byTunnel = g[j].kind == kTunnel;
+            }
+            for (size_t j = i, back = 0; j-- > 0 && !byTunnel;) {
+                back += (size_t)std::lround(std::hypot(g[j + 1].x - g[j].x, g[j + 1].y - g[j].y));
+                if (back > kTunnelFloorAhead + 2.0) break;
+                byTunnel = g[j].kind == kTunnel;
+            }
+            const bool grassyMedian = a.grassMedian > 0 || c.grassMedian > 0;
+            const bool grassy = !byTunnel && (a.grassMedian > 0 || c.grassMedian > 0 || a.dirt > 0 || c.dirt > 0);
             clearAround(b, [&](V2 p) {
-                const double t = std::clamp(dot(p - pa, e) / ee, 0.0, 1.0);
+                const double tr = dot(p - pa, e) / ee, t = std::clamp(tr, 0.0, 1.0);
+                if (byTunnel && grassyMedian && (tr <= 0.0 || tr >= 1.0)) return 1.0;  // (its ends: the neighbours' to say; a wide median's round caps would clear far back)
                 const double r = r0 + (r1 - r0) * t;
                 const V2 foot = pa + e * t;
                 const double off = smooth(r, r + kEase, dist(p, foot));
@@ -219,7 +235,7 @@ bool Scatter::loadMeshes() {
     std::vector<uint16_t> ix[kLods];
     const std::string names[kLods] = {kind_.mesh + ".obj", kind_.mesh + "_low.obj", kind_.mesh + "_lower.obj"};
     for (int l = 0; l < kLods; ++l)
-        if (!loadObj(std::string(RG_ASSET_DIR) + "/" + names[l], v[l], ix[l])) {
+        if (!loadObj(std::string(RG_ASSET_DIR) + "/foliage/" + names[l], v[l], ix[l])) {
             if (l == 0) return false;
             v[l] = v[l - 1], ix[l] = ix[l - 1];  // (a level missing: the one before it)
         }

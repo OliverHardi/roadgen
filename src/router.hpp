@@ -160,6 +160,7 @@ struct Road {
     float nominalWidth = 0;       // typical paved + shoulder width (m), from nominalWidth()
     float minRadius = 0;          // tightest curve (m), 0 if none
     int advisoryCurves = 0;       // curves below design speed
+    float designSpeed = 0;        // km/h its alignment was fitted for (curves' speedKmh below it get warning signs)
     Box bounds;
     double length = 0, straightLength = 0, bridgeLength = 0, tunnelLength = 0;
     float maxGrade = 0;

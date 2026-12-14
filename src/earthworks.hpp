@@ -42,6 +42,9 @@ struct Earthworks {
 // wide, sloping kVergeDrop down), so the two never have to meet exactly.
 constexpr float kStampDrop = 0.3f;
 constexpr double kVergeWidth = 1.0, kVergeDrop = 0.5;
+// A grass median turns to a concrete floor this far before a tunnel (the
+// terrain is opened 6 m in front of a portal), and its grass stops there.
+constexpr double kTunnelFloorAhead = 8.0;
 constexpr uint8_t kHidden = 3;       // StampPt::kind: under a junction surface (the junction stamps it)
 
 // Road stations covered by junction surfaces (the road isn't drawn there).
@@ -106,6 +109,23 @@ struct Stamp {
 
 // Pad surface height at p (from its legs; flat at padZ without them).
 double padHeight(const Stamp& st, V2 p);
+// A roundabout's central island: open ground (the real grass shows) inside
+// the kerb and a concrete apron kApron wide. The ground there over the pad
+// surface: rising from under the pavement at the kerb to just under the
+// apron's top by its inner edge, then a low dome. False outside the island
+// (the ordinary pad ground). islandGrass: how far in from the kerb grass grows.
+constexpr double kApron = 2.0, kApronTop = 0.18, kIslandGrass = kApron + 0.4;
+inline double islandInner(const Stamp& st) { return st.ringRadius > 0 ? st.ringRadius - st.ringWidth : 0.0; }
+inline bool islandGround(const Stamp& st, V2 p, double& rise) {
+    const double rI = islandInner(st);
+    if (rI <= kApron + 1.0) return false;
+    const double d = dist(p, st.padPos);
+    if (d >= rI - 0.4) return false;
+    const double edge = rI - kApron - 0.2;  // (the ground just under the apron's inner edge by here)
+    const double t = smoothstep(rI - 0.4, edge, d), dome = d < edge ? 0.45 * (1.0 - (d / edge) * (d / edge)) : 0.0;
+    rise = -kStampDrop + (kApronTop - 0.06 + kStampDrop) * t + dome;
+    return true;
+}
 // Wall factor (0..1) of a pad's edge at p: near a bridge leg's mouth its
 // edge is walled (1 at the mouth, easing off over the leg's wingR).
 double padWall(const Stamp& st, V2 p);

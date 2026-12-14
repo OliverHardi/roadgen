@@ -28,6 +28,7 @@
 #include "trees.hpp"
 #include "intersections.hpp"
 #include "noise.hpp"
+#include "poles.hpp"
 #include "router.hpp"
 #include "workers.hpp"
 
@@ -73,7 +74,8 @@ public:
     bool wireframe = false;        // everything (terrain, water, roads, bridges) as wireframe (F)
     bool drawWater = true;         // the water pass (off: the lake and sea beds show; for timing it)
     double roadDistance = 12000;  // road meshes (m)
-    int pendingTiles() const { return tilesInflight_ + (int)tilesWanted_ + sitesInflight_ + stampsInflight_ + (stampsDirty_ ? 1 : 0) + treeInflight_ + treeWanted_; }
+    double viewPixelsH = 1080;     // the view's height in pixels (the wires' least width)
+    int pendingTiles() const { return tilesInflight_ + (int)tilesWanted_ + sitesInflight_ + stampsInflight_ + polesInflight_ + (stampsDirty_ ? 1 : 0) + treeInflight_ + treeWanted_; }
     int gradingSites() const { return (int)sites_.size(); }
     int pendingMeshes() const { return meshesWanted_; }
     int drawnNodes() const { return (int)nodes_.size(); }
@@ -119,11 +121,21 @@ private:
     // the detail for its distance. Per road: the stamp its meshes are built
     // on, and per detail the signature built and the cells it filled.
     static constexpr double kRoadCell = 512.0;
+    // Its utility line (poles.hpp), planned on the workers from its stamp
+    // and the roads near it (nearSig: their keys, redone when the set of
+    // roads changes): the signature planned for, and in flight. Its wires
+    // are meshes of their own, in the same cells (wcells).
     struct RoadLod {
         uint64_t stampSig = 0, builtSig[3] = {0, 0, 0}, lastSeen = 0;
         std::shared_ptr<Stamp> st;
-        std::vector<uint64_t> cells[3];
+        std::vector<uint64_t> cells[3], wcells[3], scells[3];  // road, wires, sign panels
+        uint64_t poleSig = 0, poleJob = 0, nearVer = 0, nearSig = 0;
+        std::shared_ptr<const std::vector<PoleLine>> poles;
     };
+    struct PoleDone { uint64_t key, gen, sig; std::shared_ptr<const std::vector<PoleLine>> poles; };
+    std::vector<PoleDone> poleDone_;  // (under mx_)
+    int polesInflight_ = 0;
+    uint64_t roadsVer_ = 0;  // the set of roads (count, finalized): near roads are looked up again when it changes
     std::unordered_map<uint64_t, RoadLod> roadLods_;
     std::vector<StampDone> stampDone_;  // (under mx_)
     int stampsInflight_ = 0;
@@ -153,13 +165,17 @@ private:
         double zmin = 0, zmax = 0;
         uint64_t sig = 0, lastSeen = 0;
         uint32_t bridgeTris = 0;  // of count / 3: bridges' (abutments; the rest is road)
+        bool wire = false;        // power line wires (WireVtx; the wire pipeline)
     };
     struct Vtx { float x, y, z; uint32_t c; };
 
     Gpu* gpu_ = nullptr;
     SDL_GPUGraphicsPipeline* terrainFastPipe_ = nullptr;  // (nodes with no tunnel opening: no discard)
     SDL_GPUGraphicsPipeline *terrainPipe_ = nullptr, *terrainWirePipe_ = nullptr, *roadPipe_ = nullptr, *roadWirePipe_ = nullptr;
-    SDL_GPUGraphicsPipeline *waterPipe_ = nullptr, *waterWirePipe_ = nullptr;
+    SDL_GPUGraphicsPipeline *waterPipe_ = nullptr, *waterWirePipe_ = nullptr, *powerWirePipe_ = nullptr, *signPipe_ = nullptr;
+    SDL_GPUTexture* signAtlas_ = nullptr;  // assets/signs/atlas.png
+    SDL_GPUSampler* signSampler_ = nullptr;
+    bool loadSignAtlas();
     SDL_GPUSampler* nearest_ = nullptr;
     SDL_GPUTexture *grassDiff_ = nullptr, *grassNrm_ = nullptr;  // the ground textures (mipmapped)
     SDL_GPUSampler* repeat_ = nullptr;                             // trilinear, anisotropic (4x), wrapping: the ground's colour
@@ -204,7 +220,10 @@ private:
     struct SigCache { uint64_t fp = 0, sig = 0, checked = 0, used = 0; };
     std::unordered_map<const Road*, SigCache> sigs_;
     uint64_t roadSig(const Road& r);
-    std::vector<const Mesh*> drawList_;
+    std::vector<const Mesh*> drawList_, wireList_, signList_;
+    // The junction legs that stop, by road (for its stop signs); rebuilt when the junctions change.
+    std::unordered_map<EdgeKey, std::vector<IxLegGeom>, EdgeKeyHash> stopLegs_;
+    uint64_t stopLegsSig_ = 0;
     int meshesWanted_ = 0, roadsDrawn_ = 0;
     int64_t roadTris_ = 0, bridgeTris_ = 0;  // drawn this frame
 

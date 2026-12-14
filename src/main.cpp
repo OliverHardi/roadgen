@@ -3318,6 +3318,7 @@ void App::render() {
         for (size_t i = 0; i < roads_.size(); ++i) refs.push_back({i, &roads_[i].road});
         for (size_t i = 0; i < ramps_.size(); ++i) refs.push_back({(1ull << 61) | i, &ramps_[i]});
         for (size_t i = 0; i < links_.size(); ++i) refs.push_back({(1ull << 60) | i, &links_[i].road});
+        v3_.viewPixelsH = viewH_;
         v3_.update(T_, *workers_, frame_, viewW_ / viewH_, refs, intersections_);
         return;
     }
@@ -3601,10 +3602,10 @@ void App::drawIntersections(const Box& view, bool showDetail) {
                     painter_.polyline(l.data(), l.size(), lineW, yellow);
                 }
             } else {
-                painter_.dashedPolyline(ix.through.data(), ix.through.size(), lineW, 3.0, 9.0, 0, yellow);
+                painter_.dashedPolyline(ix.through.data(), ix.through.size(), lineW, kDashOn, kDashPeriod - kDashOn, 0, yellow);
             }
         }
-        for (const auto& ln : ix.throughLanes) painter_.dashedPolyline(ln.data(), ln.size(), lineW, 3.0, 9.0, 0, white);
+        for (const auto& ln : ix.throughLanes) painter_.dashedPolyline(ln.data(), ln.size(), lineW, kDashOn, kDashPeriod - kDashOn, 0, white);
     }
 }
 
@@ -4214,6 +4215,10 @@ void App::run() {
             int sig = 0, br = 0;
             for (const Intersection& ix : intersections_) { sig += ix.control == kCtlSignals; br += ix.branch; }
             std::printf(" (%d signalized, %d branch T's)\n", sig, br);
+            if (std::getenv("RG_RINGS"))  // where the roundabouts are
+                for (const Intersection& ix : intersections_)
+                    if (ix.family == kIxRoundabout)
+                        std::printf("roundabout at (%.0f,%.0f) z %.1f, radius %.1f, ring %.1f\n", ix.pos.x, ix.pos.y, ix.z, ix.ringRadius, ix.ringWidth);
             std::printf("interchanges: %d diamond (%d with roundabout terminals), %d parclo, %d trumpet, %d cloverleaf, %d freeway T, %zu ramps, %d diamonds failed\n",
                         diamonds_, dogbones_, parclos_, trumpets_, cloverleafs_, freewayTs_, ramps_.size(), diamondFailed_);
             if (std::getenv("RG_STRUCT")) {  // bridges and tunnels per road class
@@ -4612,9 +4617,9 @@ void App::run() {
                             while (j < e.road.kind.size() && e.road.kind[j] == kTunnel) ++j;
                             const V2 b = e.road.pts[std::min(j, e.road.pts.size() - 1)];
                             const V2 h0 = e.road.normals[i + 1], h1 = e.road.normals[std::min(j, e.road.pts.size() - 1)];
-                            std::printf("tunnel %s at (%.0f,%.0f) to (%.0f,%.0f), %.0f m, heading in %.0f, out %.0f deg\n", roadClassName(e.road.roadClass), e.road.pts[i + 1].x,
+                            std::printf("tunnel %s at (%.0f,%.0f) to (%.0f,%.0f), %.0f m, heading in %.0f, out %.0f deg, median %.1f m\n", roadClassName(e.road.roadClass), e.road.pts[i + 1].x,
                                         e.road.pts[i + 1].y, b.x, b.y, (j - i - 1) * e.road.step, std::atan2(-h0.x, h0.y) * 180 / M_PI,
-                                        std::atan2(-h1.x, h1.y) * 180 / M_PI);
+                                        std::atan2(-h1.x, h1.y) * 180 / M_PI, e.road.xs.divided() ? e.road.xs.median((i + 1) * e.road.step) : 0.0);
                         }
             if (std::getenv("RG_TUNNELS")) {  // how deep the approach cuttings are: at the portal, and the most over 60 m before it
                 double sum[3] = {0, 0, 0}, sumMax[3] = {0, 0, 0}, worst[3] = {0, 0, 0};

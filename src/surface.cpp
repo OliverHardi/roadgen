@@ -187,9 +187,9 @@ RoadSurface roadSurface(const Road& r, double s0, double s1, const std::vector<G
                         solid([&](size_t k) { return sg * (bd[sd][k][i] + into); }, 0.15, mk == Marking::EdgeYellow, gs, isK);
                         break;
                     }
-                    case Marking::LaneLine: dashes(sd, i, 12.0, 3.0, 0.15, false, is); break;
+                    case Marking::LaneLine: dashes(sd, i, kDashPeriod, kDashOn, 0.15, false, is); break;
                     case Marking::AuxLine: dashes(sd, i, 6.0, 1.5, 0.4, false, is); break;
-                    case Marking::CentreDashed: dashes(sd, i, 12.0, 3.0, 0.15, true, is); break;
+                    case Marking::CentreDashed: dashes(sd, i, kDashPeriod, kDashOn, 0.15, true, is); break;
                     case Marking::CentreDouble:
                         solid([](size_t) { return 0.12; }, 0.12, true, -1, isK);
                         solid([](size_t) { return -0.12; }, 0.12, true, -1, isK);

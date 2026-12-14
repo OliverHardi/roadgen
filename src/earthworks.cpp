@@ -725,7 +725,8 @@ std::shared_ptr<Site> solveSite(const SitePlan& plan, const Terrain& T, const Ea
                         if (t > -0.05 && t < 1.05 && dot(p - lerp(L.ea, L.eb, std::clamp(t, 0.0, 1.0)), L.dir) > -wallIn) front = true;
                     }
                     const double W = padWall(st, at);
-                    const double zp = padHeight(st, at) - kStampDrop;
+                    double zp = padHeight(st, at) - kStampDrop, rise;
+                    if (inside && islandGround(st, p, rise)) zp = padHeight(st, p) + rise;  // (a roundabout's island)
                     float k, z;
                     uint8_t wl = 0;
                     if (inside) {

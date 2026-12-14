@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wildflower meshes for the scatter system: assets/flower.obj (full),
+"""Wildflower meshes for the scatter system: assets/foliage/flower.obj (full),
 flower_low.obj and flower_lower.obj (levels of detail), plus flower.mtl.
 
 A thin, slightly leaning stem with a couple of grass-like leaves, topped by a
@@ -18,7 +18,7 @@ Run from the repository: python3 tools/flower_obj.py
 import math
 import os
 
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets")
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "foliage")
 
 
 def norm(v):
