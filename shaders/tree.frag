@@ -75,8 +75,12 @@ void main() {
     n = normalize(vNormal);
     if (leafy < 0.5 && !gl_FrontFacing) n = -n;
 #endif
+#ifdef SOLID
+    alpha = 1.0;  // (far: the leaf cards whole, their texture's colour spread over the clear parts; no discard)
+#else
     alpha = cutout(alpha);
     if (alpha < 0.02) discard;
+#endif
     c *= 1.0 + uLeaf.w * vInfo.z;
     vec3 L = normalize(uSun.xyz);
     float diff = max((dot(n, L) + 0.3) / 1.3, 0.0);

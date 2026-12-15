@@ -15,11 +15,12 @@ layout(std430, set = 0, binding = 1) readonly buffer Cells { Cell cells[]; };
 struct Out { vec4 p; vec4 q; };
 layout(std430, set = 1, binding = 0) buffer Insts { Out outs[]; };
 // Models: an indexed indirect draw per variant (5 words each, from 0);
-// planes: two plain indirect draws (4 words each, from 40).
+// planes: two plain indirect draws (4 words each, from 40); billboards (48);
+// models with solid leaves: indexed, per variant (5 words each, from 52).
 layout(std430, set = 1, binding = 1) buffer Args { uint args[]; };
 layout(set = 2, binding = 0) uniform U {
     vec4 uPlanes[5];
-    vec4 uCam;     // -, -, -, time
+    vec4 uCam;     // models' leaves solid from (m), the solid models' first instance, -, time
     vec4 uLod;     // model out to, four planes out to, two planes out to (m), switch spread (+- fraction)
     uvec4 uCap;    // per model list, four planes, two planes; variants (low byte), billboards (the rest)
     vec4 uWind;
@@ -57,7 +58,10 @@ void main() {
         if (d > dc) continue;
         base.z -= 0.6 * H * smoothstep(0.88 * dc, dc, d);
         uint list, at, first;
-        if (d < uLod.x * j) { list = v; at = v * 5u + 1u; first = v * uCap.x; }
+        if (d < uLod.x * j) {
+            if (d < uCam.x * j) { list = v; at = v * 5u + 1u; first = v * uCap.x; }
+            else { list = v; at = 52u + v * 5u + 1u; first = uint(uCam.y) + v * uCap.x; }  // (solid leaves)
+        }
         else if (d < uLod.y * j) { list = 8u; at = 41u; first = 8u * uCap.x; }
         else if (d < uThin.w * j) { list = 9u; at = 45u; first = 8u * uCap.x + uCap.y; }
         else { list = 10u; at = 49u; first = 8u * uCap.x + uCap.y + uCap.z; }

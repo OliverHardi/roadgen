@@ -78,7 +78,8 @@ struct TreeParams {
     float sizeVar = 0.25f;    // +- fraction
     float standScale = 250.0f;  // species in stands this big (m)
     // Levels of detail.
-    float meshDist = 0.0f;     // the model out to (m; 0 for now: off) ...
+    float meshDist = 250.0f;   // the model out to (m) ...
+    float opaqueFrom = 60.0f;  // ... its leaf cards drawn solid (no cut-out: cheaper) from here (m; past meshDist: never)
     float slice8Dist = 650.0f; // ... four planes out to ...
     float slice4Dist = 1500.0f; // ... two planes out to ...
     float maxDist = 2800.0f;   // ... a billboard (facing the camera) out to ...
@@ -169,7 +170,7 @@ private:
     bool loadAssets();
     bool loadVariant(const std::string& obj, const std::string& imgs, int type, std::vector<float>& verts, std::vector<uint32_t>& idx,
                      int index);
-    SDL_GPUGraphicsPipeline* meshPipe(bool wire);
+    SDL_GPUGraphicsPipeline* meshPipe(bool wire, bool opaque = false);
     SDL_GPUGraphicsPipeline* slicePipe(bool wire);
 
     Gpu* gpu_ = nullptr;
@@ -182,7 +183,7 @@ private:
     SDL_GPUSampler* sampler_ = nullptr;
     SDL_GPUBuffer *vb_ = nullptr, *ib_ = nullptr, *pool_ = nullptr, *cells_ = nullptr, *insts_ = nullptr, *args_ = nullptr;
     SDL_GPUComputePipeline* gen_ = nullptr;
-    SDL_GPUGraphicsPipeline *meshPipes_[2] = {}, *slicePipes_[2] = {};
+    SDL_GPUGraphicsPipeline *meshPipes_[4] = {}, *slicePipes_[2] = {};  // models: [wire + 2 * opaque]
     uint32_t slotCount_ = 0;
     std::vector<CellGpu> cellList_;
     CompU cu_{};

@@ -82,6 +82,20 @@ const SignType kCurveSpeed{"W13-1P", {0.61, 0.61, 0.76}};
 const SignType kExitSpeed{"W13-2", {0.91, 0.91, 0.91}};
 const SignType kMerge{"W4-1", {0.91 * kD, 0.91 * kD, 1.22 * kD}};
 const SignType kBridgeIces{"W8-13", {0.91 * kD, 0.91 * kD, 1.22 * kD}};
+const SignType kExitGore{"E5-1", {1.22, 1.22, 1.22}};
+const SignType kYield{"R1-2", {0.91, 1.22, 1.22}};
+const SignType kDoNotEnter{"R5-1", {0.76, 0.91, 0.91}};
+const SignType kWrongWay{"R5-1a", {0.91, 0.91, 1.07}};
+const SignType kCrossroad{"W2-1", {0.76 * kD, 0.91 * kD, 1.22 * kD}};
+const SignType kSideRoad{"W2-2", {0.76 * kD, 0.91 * kD, 1.22 * kD}};
+const SignType kRoundabout{"W2-6", {0.76 * kD, 0.91 * kD, 1.22 * kD}};
+const SignType kSignalAhead{"W3-3", {0.76 * kD, 0.91 * kD, 1.22 * kD}};
+const SignType kLaneEnds{"W4-2", {0.76 * kD, 0.91 * kD, 1.22 * kD}};
+const SignType kDividedBegins{"W6-1", {0.76 * kD, 0.91 * kD, 1.22 * kD}};
+const SignType kDividedEnds{"W6-2", {0.76 * kD, 0.91 * kD, 1.22 * kD}};
+const SignType kReverseTurn{"W1-3", {0.76 * kD, 0.91 * kD, 1.22 * kD}};
+const SignType kReverseCurve{"W1-4", {0.76 * kD, 0.91 * kD, 1.22 * kD}};
+const SignType kDeer{"W11-3", {0.76 * kD, 0.91 * kD, 1.22 * kD}};
 
 struct Panel {
     const Pic* pic;
@@ -153,7 +167,7 @@ struct Out {
 
 void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const Stamp& st,
                     const std::vector<std::pair<double, double>>& ranges, const std::vector<GoreSpan>& spans, const std::vector<Gore>& gores,
-                    const std::vector<IxLegGeom>& stops, Builder& B, std::vector<uint8_t>& panels, int lod) {
+                    const std::vector<SignLeg>& legs, Builder& B, std::vector<uint8_t>& panels, int lod) {
     if (lod >= 2 || r.pts.size() < 2 || atlas().empty()) return;
     Out out{B, panels, lod};
     const double sMax = (r.pts.size() - 1) * r.step;
@@ -219,18 +233,51 @@ void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const
         return false;
     };
     const int lim = std::clamp((int)std::lround(r.designSpeed / 1.609344 / 5.0) * 5, 25, 70);
-    // Stops, and stop ahead.
-    for (const IxLegGeom& g : stops) {
-        const Sta q = staAt(r, g.mouthStation);
-        if (q.kind == kBridge) continue;
-        const V2 left{-g.dir.y, g.dir.x};
-        const V2 at = g.mouth + g.dir * 1.2 + left * (g.edgeL + kVergeWidth + 0.6);
-        const double edgeZ = q.z - q.bank * dot(left, q.n) * g.edgeL;
-        if (const Panel p = panelOf(kStop); p.pic) out.assembly(at, ground(at), edgeZ, 1.52, g.dir, {p});
-        if (r.designSpeed >= 90.0f && !r.isRamp) {
-            const bool alongS = dot(g.dir, V2{q.n.y, -q.n.x}) > 0;  // the leg leaves the junction toward +s: its traffic in travels -s
-            if (alongS) place(g.mouthStation + 160.0, 1, -10.0, 6, {panelOf(kStopAhead)});
-            else place(g.mouthStation - 160.0, 0, 10.0, 6, {panelOf(kStopAhead)});
+    // Junction legs. A leg leaving its junction toward +s: traffic coming in travels -s.
+    auto alongS = [&](const IxLegGeom& g) { const Sta q = staAt(r, g.mouthStation); return dot(g.dir, V2{q.n.y, -q.n.x}) > 0; };
+    // A post `along` m out of a leg's mouth (away from the junction), left or right of the leg's direction, facing n.
+    auto legPost = [&](const IxLegGeom& g, double along, bool leftOfDir, V2 n, const std::vector<Panel>& ps) {
+        for (const Panel& p : ps)
+            if (!p.pic) return;
+        const bool up = alongS(g);
+        const double s = g.mouthStation + (up ? along : -along);
+        if (s < 0 || s > sMax) return;
+        const Sta q = staAt(r, s);
+        if (q.kind != kGround) return;
+        const bool leftOfS = leftOfDir == up;
+        const double edge = leftOfS ? r.xs.pavedEdge(1, s) : -r.xs.pavedEdge(0, s);
+        const V2 at = q.p + q.n * (edge + (leftOfS ? 1.0 : -1.0) * (kVergeWidth + 0.6));
+        out.assembly(at, ground(at), q.z - q.bank * edge, 1.52, n, ps);
+    };
+    // A sign `d` m before the junction for the traffic coming in on a leg.
+    auto before = [&](const IxLegGeom& g, double d, const std::vector<Panel>& ps) {
+        if (alongS(g)) place(g.mouthStation + d, 1, -10.0, 6, ps);
+        else place(g.mouthStation - d, 0, 10.0, 6, ps);
+    };
+    for (const SignLeg& l : legs) {
+        const IxLegGeom& g = l.g;
+        if (r.isRamp && g.oneWay == 1) {  // an exit ramp's end: against going up it from the junction
+            const V2 n = g.dir * -1.0;
+            for (bool lt : {true, false}) {
+                legPost(g, 4.0, lt, n, {panelOf(kDoNotEnter)});
+                legPost(g, 50.0, lt, n, {panelOf(kWrongWay)});
+            }
+        }
+        if (g.oneWay == 2) continue;  // (no traffic comes in)
+        if (l.control == kCtlStop && g.stop) {
+            legPost(g, 1.2, true, g.dir, {panelOf(kStop)});
+            if (r.designSpeed >= 90.0f && !r.isRamp) before(g, 160.0, {panelOf(kStopAhead)});
+        } else if (l.family == kIxRoundabout) {
+            legPost(g, 1.2, true, g.dir, {panelOf(kYield)});
+            before(g, 150.0, {panelOf(kRoundabout)});
+        } else if (l.control == kCtlSignals) {
+            before(g, 150.0, {panelOf(kSignalAhead)});
+        } else if (r.designSpeed >= 90.0f && !r.isRamp && !l.others.empty()) {  // carrying on through: the road(s) joining it
+            if (l.family == kIxCross || l.others.size() >= 2) before(g, 150.0, {panelOf(kCrossroad)});
+            else {
+                const V2 h = g.dir * -1.0, m = l.others[0];
+                before(g, 150.0, {panelOf(kSideRoad, h.x * m.y - h.y * m.x > 0 ? "L" : "R")});
+            }
         }
     }
     // Merges ahead (on the road an entrance ramp joins).
@@ -243,7 +290,19 @@ void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const
         if (g.bSide == 0) place(tip - 200.0, 0, 10.0, 8, {p});
         else place(tip + 200.0, 1, -10.0, 8, {p});
     }
-    // An exit ramp's speed, past its gore.
+    // An exit ramp's gore sign, where it has parted from the carriageway
+    // (in the gore, facing the traffic coming up to it), and its speed past the gore.
+    if (r.isRamp && r.branch[0].on)
+        for (const Gore& g : gores) {
+            if (g.a != &r || g.yellow || g.aTip > 0.5 * sMax) continue;
+            const double s = std::max(g.aTip, g.aEnd) + 8.0;
+            if (s > sMax || r.kind[sample(s)] != kGround) continue;
+            const Sta q = staAt(r, s);
+            const double lat = g.aEdge == 0 ? edgeLat(r, 0, 0, s) + 2.5 : edgeLat(r, 0, 1, s) - 2.5;
+            const V2 at = q.p + q.n * lat;
+            if (const Panel p = panelOf(kExitGore, g.bEdge == 1 ? "R" : "L"); p.pic)
+                out.assembly(at, ground(at), q.z - q.bank * lat, 2.13, V2{-q.n.y, q.n.x}, {p});
+        }
     if (r.isRamp) {
         double slow = 1e9;
         for (const Curve& c : r.align.curves) slow = std::min(slow, (double)c.speedKmh);
@@ -252,23 +311,37 @@ void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const
             if (g.a == &r && !g.yellow && r.branch[0].on && g.aTip < 0.5 * sMax && mph >= 20 && mph <= 55)
                 place(std::max(g.aTip, g.aEnd) + 15.0, 0, 10.0, 6, {panelOf(kExitSpeed, "-" + std::to_string(mph))});
     }
-    // Curves: their warning ahead, and chevrons round them.
-    for (const Curve& c : r.align.curves) {
+    // Curves: their warning ahead, and chevrons round them. Two tight
+    // curves one way then the other, less than 600 ft apart: one reverse
+    // turn / curve sign ahead of the pair (the slower one's speed), each way.
+    const std::vector<Curve>& cv = r.align.curves;
+    auto tight = [&](size_t i) { return r.designSpeed > 0 && r.designSpeed - cv[i].speedKmh >= 16.0; };  // (10 mph)
+    auto mphOf = [&](double kmh) { return std::max(10, (int)std::floor(kmh / 1.609344 / 5.0) * 5); };
+    std::vector<bool> pairNext(cv.size(), false);  // curve i and i + 1 a reverse pair
+    for (size_t i = 0; i + 1 < cv.size(); ++i)
+        pairNext[i] = tight(i) && tight(i + 1) && cv[i].sign * cv[i + 1].sign < 0 && cv[i + 1].sStart - cv[i].sEnd < 183.0 && (i == 0 || !pairNext[i - 1]);
+    for (size_t ci = 0; ci < cv.size(); ++ci) {
+        const Curve& c = cv[ci];
+        if (!tight(ci)) continue;
         const double lose = r.designSpeed - c.speedKmh;
-        if (r.designSpeed <= 0 || lose < 16.0) continue;  // (10 mph)
-        const int mph = std::max(10, (int)std::floor(c.speedKmh / 1.609344 / 5.0) * 5);
+        const int mph = mphOf(c.speedKmh);
         const double ahead = std::clamp(30.0 + 0.9 * lose, 30.0, 120.0);
         for (int dirn = 0; dirn < 2; ++dirn) {
             if (dirn == 1 && r.isRamp) continue;
+            // Met first of a pair (+s: its first; -s: its second), or second (none).
+            const bool first = dirn == 0 ? pairNext[ci] : ci > 0 && pairNext[ci - 1];
+            const bool second = dirn == 0 ? ci > 0 && pairNext[ci - 1] : pairNext[ci];
+            if (second) continue;
+            const int m = first ? mphOf(std::min(c.speedKmh, cv[dirn == 0 ? ci + 1 : ci - 1].speedKmh)) : mph;
             const bool left = (c.sign > 0) == (dirn == 0);  // as its traffic meets it
-            std::vector<Panel> ps{panelOf(mph <= 30 ? kTurn : kCurve, left ? "L" : "R")};
-            if (mph <= 50) ps.push_back(panelOf(kCurveSpeed, "-" + std::to_string(mph)));
+            std::vector<Panel> ps{panelOf(first ? (m <= 30 ? kReverseTurn : kReverseCurve) : (m <= 30 ? kTurn : kCurve), left ? "L" : "R")};
+            if (m <= 50) ps.push_back(panelOf(kCurveSpeed, "-" + std::to_string(m)));
             if (dirn == 0) place(c.sStart - ahead, 0, 5.0, 6, ps);
             else place(c.sEnd + ahead, 1, -5.0, 6, ps);
         }
         // Chevrons on the outside, both ways back to back (one way on a ramp):
-        // 40 ft apart at 15 mph and under, 80 to 30, 120 to 45, 160 to 60.
-        const double gap = (mph <= 15 ? 40.0 : mph <= 30 ? 80.0 : mph <= 45 ? 120.0 : 160.0) * 0.3048;
+        // twice as dense as MUTCD's 40 ft apart at 15 mph and under, 80 to 30, 120 to 45, 160 to 60.
+        const double gap = (mph <= 15 ? 40.0 : mph <= 30 ? 80.0 : mph <= 45 ? 120.0 : 160.0) * 0.3048 * 0.5;  // (twice as dense)
         const int sd = c.sign > 0 ? 0 : 1;  // the outside
         const double a = c.sStart + 0.5 * c.spiralLength, b = c.sEnd - 0.5 * c.spiralLength;
         const int n = std::max(2, (int)std::floor((b - a) / gap) + 1);
@@ -305,6 +378,35 @@ void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const
                 lastEnd = s1;
             }
             i = j + 1;
+        }
+    }
+    // Lanes ending, and medians opening and closing (scanned every 10 m), each way.
+    if (!r.isRamp && sMax > 20.0) {
+        const double h = 10.0;
+        const bool div = r.xs.divided();
+        for (double s = 0; s + h <= sMax; s += h) {
+            // +s traffic, from s to s + h; -s traffic, from s + h to s.
+            if (r.xs.lanesAt(0, s + h) < r.xs.lanesAt(0, s)) place(s - 150.0, 0, 10.0, 6, {panelOf(kLaneEnds, "R")});
+            if (r.xs.lanesAt(1, s) < r.xs.lanesAt(1, s + h)) place(s + h + 150.0, 1, -10.0, 6, {panelOf(kLaneEnds, "R")});
+            if (div) {
+                const bool a = r.xs.median(s) >= 0.5, b = r.xs.median(s + h) >= 0.5;
+                if (a != b) {
+                    place(s - 120.0, 0, 10.0, 6, {panelOf(b ? kDividedBegins : kDividedEnds)});
+                    place(s + h + 120.0, 1, -10.0, 6, {panelOf(a ? kDividedBegins : kDividedEnds)});
+                }
+            }
+        }
+    }
+    // Deer: now and then (a quarter of every 1.2 km) on a country road in the woods.
+    if (r.roadClass == kCountry && !r.isRamp && !r.lane) {
+        const uint64_t kh = EdgeKeyHash()(r.key);
+        for (int k = 0; (k + 0.5) * 1200.0 < sMax; ++k) {
+            const double s = (k + 0.5) * 1200.0;
+            if (hashCombine(kh, (uint64_t)k + 0xDEE5) % 4 != 0) continue;
+            const V2 p = r.pts[sample(s)];
+            if (T.countryside(p.x, p.y) < 0.6) continue;
+            place(s, 0, 10.0, 6, {panelOf(kDeer)});
+            place(s + 150.0, 1, 10.0, 6, {panelOf(kDeer)});
         }
     }
     // Speed limits: past each junction (each drawn range's start, for

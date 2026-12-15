@@ -881,7 +881,7 @@ void buildGore(const Gore& g, const Terrain& T, Builder& B) {
 }
 
 void buildRoad(const Road& r, const Terrain& T, const Earthworks& ew, Builder& B, const Claims& claims, const Stamp& st,
-               const std::vector<Gore>& gores, const std::vector<IxLegGeom>& stops, std::vector<uint8_t>& signPanels, int lod) {
+               const std::vector<Gore>& gores, const std::vector<SignLeg>& legs, std::vector<uint8_t>& signPanels, int lod) {
     if (r.pts.size() < 2) return;
     const std::vector<GoreSpan> spans = goreSpans(r, gores);
     const auto ranges = drawnRanges(r, claims);
@@ -889,7 +889,7 @@ void buildRoad(const Road& r, const Terrain& T, const Earthworks& ew, Builder& B
         buildRoadRange(r, T, B, s0, s1, spans, lod);
         buildAbutments(r, T, B, s0, s1, st);
     }
-    buildRoadSigns(r, T, ew, st, ranges, spans, gores, stops, B, signPanels, lod);
+    buildRoadSigns(r, T, ew, st, ranges, spans, gores, legs, B, signPanels, lod);
     for (const Gore& g : gores)
         if (g.a == &r) buildGore(g, T, B);
 }
@@ -1818,21 +1818,29 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
     {
         uint64_t h = intersections.size();
         for (const Intersection& ix : intersections) h = hashCombine(h, ix.legs.size() * 2 + ix.control);
-        if (h != stopLegsSig_) {
-            stopLegsSig_ = h;
-            stopLegs_.clear();
+        if (h != signLegsSig_) {
+            signLegsSig_ = h;
+            signLegs_.clear();
             for (const Intersection& ix : intersections)
-                if (ix.control == kCtlStop)  // (signalized ones stop too, at their lights)
-                    for (const IxLegGeom& g : ix.legs)
-                        if (g.stop && g.oneWay != 2) stopLegs_[g.key].push_back(g);
+                for (const IxLegGeom& g : ix.legs) {
+                    SignLeg l{g, ix.control, ix.family, {}};
+                    for (const IxLegGeom& o : ix.legs)
+                        if (!(o.key == g.key)) l.others.push_back(o.dir);
+                    signLegs_[g.key].push_back(std::move(l));
+                }
+            if (std::getenv("RG_SIGNS"))  // (debugging: the junctions with signs of their own)
+                for (const Intersection& ix : intersections)
+                    if (ix.control == kCtlSignals || ix.family == kIxRoundabout || std::any_of(ix.legs.begin(), ix.legs.end(), [](auto& g) { return g.oneWay == 1; }))
+                        std::printf("junction at %.0f %.0f: %s\n", ix.pos.x, ix.pos.y,
+                                    ix.control == kCtlSignals ? "signals" : ix.family == kIxRoundabout ? "roundabout" : "exit ramp end");
         }
     }
-    static const std::vector<IxLegGeom> noStops;
+    static const std::vector<SignLeg> noLegs;
     for (const RoadRef& rr : roads) {
         const Road& rd = *rr.road;
         if (!rd.finalized || rd.pts.size() < 2 || rd.roadZ.size() != rd.pts.size()) continue;
-        auto sit = stopLegs_.find(rd.key);
-        const std::vector<IxLegGeom>& stops = sit == stopLegs_.end() ? noStops : sit->second;
+        auto sit = signLegs_.find(rd.key);
+        const std::vector<SignLeg>& legs = sit == signLegs_.end() ? noLegs : sit->second;
         double zmin = 1e30, zmax = -1e30;
         for (float z : rd.roadZ) { zmin = std::min(zmin, (double)z); zmax = std::max(zmax, (double)z); }
         auto cit = claims.find(rd.key);
@@ -1840,7 +1848,8 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
         auto sig = [&] {
             uint64_t h = roadSig(rd);
             for (auto [a, b] : cl) h = hashCombine(h, hashCombine((uint64_t)std::llround(a * 100), (uint64_t)std::llround(b * 100)));
-            for (const IxLegGeom& g : stops) h = hashCombine(h, (uint64_t)std::llround(g.mouthStation * 100) + 0x5709);
+            for (const SignLeg& l : legs)
+                h = hashCombine(h, (uint64_t)std::llround(l.g.mouthStation * 100) + 0x5709 + l.control * 7 + l.family * 31 + l.others.size() * 131);
             for (const Gore& g : gores_)
                 if (g.a == &rd || g.b == &rd)
                     h = hashCombine(h, hashCombine((uint64_t)std::llround(g.b0 * 100 + g.b1), (uint64_t)std::llround(g.aEnd * 100 + g.aTip)));
@@ -1969,7 +1978,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 if (L.stampSig != s || !polesReady || !canBuild()) { ++meshesWanted_; continue; }
                 std::vector<uint8_t> data, wires, panels;
                 Builder B{data, rb.lo.x, rb.lo.y};
-                buildRoad(rd, T, earthworks, B, cl, *L.st, gores_, stops, panels, lod);
+                buildRoad(rd, T, earthworks, B, cl, *L.st, gores_, legs, panels, lod);
                 if (pk != kNoPoles) {
                     buildPoles(*L.poles, B, lod);
                     buildWires(*L.poles, wires, B.ox, B.oy, lod);

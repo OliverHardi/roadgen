@@ -29,6 +29,7 @@
 #include "intersections.hpp"
 #include "noise.hpp"
 #include "poles.hpp"
+#include "signs.hpp"
 #include "router.hpp"
 #include "workers.hpp"
 
@@ -221,9 +222,9 @@ private:
     std::unordered_map<const Road*, SigCache> sigs_;
     uint64_t roadSig(const Road& r);
     std::vector<const Mesh*> drawList_, wireList_, signList_;
-    // The junction legs that stop, by road (for its stop signs); rebuilt when the junctions change.
-    std::unordered_map<EdgeKey, std::vector<IxLegGeom>, EdgeKeyHash> stopLegs_;
-    uint64_t stopLegsSig_ = 0;
+    // The junction legs by road (for its signs); rebuilt when the junctions change.
+    std::unordered_map<EdgeKey, std::vector<SignLeg>, EdgeKeyHash> signLegs_;
+    uint64_t signLegsSig_ = 0;
     int meshesWanted_ = 0, roadsDrawn_ = 0;
     int64_t roadTris_ = 0, bridgeTris_ = 0;  // drawn this frame
 

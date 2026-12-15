@@ -30,7 +30,9 @@ constexpr uint32_t kMeshCap = 4096;     // model instances per variant
 constexpr uint32_t kSlice8Cap = 65536;  // four planes
 constexpr uint32_t kSlice4Cap = 262144; // two planes
 constexpr uint32_t kBillCap = 524288;   // billboards
-constexpr uint32_t kArgs = 64;          // words of indirect draws: models (5 each, from 0), four planes (40), two (44), billboards (48)
+constexpr uint32_t kArgs = 96;          // words of indirect draws: models (5 each, from 0), four planes (40), two (44), billboards (48), solid models (5 each, from 52)
+constexpr uint32_t kSolidArgs = 52;
+constexpr uint32_t solidBase() { return kMaxTreeVariants * kMeshCap + kSlice8Cap + kSlice4Cap + kBillCap; }  // the solid models' instances
 constexpr uint32_t kSlots = 2560;       // cells kept on the GPU
 constexpr uint32_t kMaxCells = 4096;    // drawn per frame
 // The directions a slice picture faces, by angle (45 degrees apart).
@@ -108,6 +110,17 @@ void uploadCutout(Gpu& gpu, SDL_GPUTexture* tex, uint32_t w, uint32_t h, uint32_
             have.swap(next);
             if (!any) break;
         }
+        // Past that, the mean colour (far trees may draw their leaf cards whole, clear parts and all).
+        double mean[3] = {0, 0, 0}, wsum = 0;
+        for (size_t i = 0; i < have.size(); ++i)
+            if (m[i * 4 + 3] > 0.5f) {
+                for (int c = 0; c < 3; ++c) mean[c] += m[i * 4 + c];
+                ++wsum;
+            }
+        if (wsum > 0)
+            for (size_t i = 0; i < have.size(); ++i)
+                if (!have[i])
+                    for (int c = 0; c < 3; ++c) m[i * 4 + c] = (float)(mean[c] / wsum);
     }
     auto renormal = [](float* p) {
         float v[3] = {p[0] * 2 - 1, p[1] * 2 - 1, p[2] * 2 - 1};
@@ -480,7 +493,10 @@ bool Trees::loadAssets() {
             const fs::path dir = o.parent_path();
             const std::string stem = o.stem().string();
             std::string imgs;
-            for (const fs::path& c : {dir / (stem + "_imgs"), dir / ("imgs_" + stem), dir / "imgs"})
+            size_t nd = stem.size();  // (the model's trailing number: pine2.obj takes imgs2/)
+            while (nd > 0 && std::isdigit((unsigned char)stem[nd - 1])) --nd;
+            const std::string num = nd < stem.size() ? stem.substr(nd) : std::string("-");
+            for (const fs::path& c : {dir / (stem + "_imgs"), dir / ("imgs_" + stem), dir / ("imgs" + num), dir / "imgs"})
                 if (fs::is_directory(c, ec)) { imgs = c.string(); break; }
             if (imgs.empty()) {
                 std::fprintf(stderr, "trees: %s: no slice pictures beside it (imgs/)\n", o.string().c_str());
@@ -531,11 +547,11 @@ bool Trees::loadAssets() {
 
 // ---------------------------------------------------------------- GPU
 
-SDL_GPUGraphicsPipeline* Trees::meshPipe(bool wire) {
-    SDL_GPUGraphicsPipeline*& slot = meshPipes_[wire];
+SDL_GPUGraphicsPipeline* Trees::meshPipe(bool wire, bool opaque) {
+    SDL_GPUGraphicsPipeline*& slot = meshPipes_[wire + 2 * opaque];
     if (slot) return slot;
     SDL_GPUShader* v = gpu_->shader("tree_mesh.vert");
-    SDL_GPUShader* f = gpu_->shader("tree.frag");
+    SDL_GPUShader* f = gpu_->shader(opaque ? "tree.frag:SOLID" : "tree.frag");
     if (!v || !f) return nullptr;
     SDL_GPUVertexBufferDescription vb{};
     vb.slot = 0;
@@ -559,7 +575,7 @@ SDL_GPUGraphicsPipeline* Trees::meshPipe(bool wire) {
     ci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;  // (leaf cards: both sides)
     ci.rasterizer_state.fill_mode = wire ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
     ci.multisample_state.sample_count = samples_;
-    ci.multisample_state.enable_alpha_to_coverage = samples_ != SDL_GPU_SAMPLECOUNT_1;
+    ci.multisample_state.enable_alpha_to_coverage = samples_ != SDL_GPU_SAMPLECOUNT_1 && !opaque;
     ci.depth_stencil_state.enable_depth_test = true;
     ci.depth_stencil_state.enable_depth_write = true;
     ci.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
@@ -618,7 +634,7 @@ bool Trees::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount 
     pool_ = gpu.buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, kSlots * kTreesPerCell * sizeof(TreeInst));
     cells_ = gpu.buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, kMaxCells * sizeof(CellGpu));
     insts_ = gpu.buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                        (kMaxTreeVariants * kMeshCap + kSlice8Cap + kSlice4Cap + kBillCap) * sizeof(Out));
+                        (2 * kMaxTreeVariants * kMeshCap + kSlice8Cap + kSlice4Cap + kBillCap) * sizeof(Out));  // (solid models last)
     args_ = gpu.buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_INDIRECT, kArgs * sizeof(uint32_t));
     gen_ = gpu.computePipeline("trees.comp");
     const bool ok = sampler_ && pool_ && cells_ && insts_ && args_ && gen_ && loadAssets() && meshPipe(false) && slicePipe(false);
@@ -641,9 +657,10 @@ void Trees::shutdown() {
         if (b) gpu_->releaseBuffer(b);
     vb_ = ib_ = pool_ = cells_ = insts_ = args_ = nullptr;
     if (gen_) SDL_ReleaseGPUComputePipeline(d, gen_), gen_ = nullptr;
-    for (auto* arr : {meshPipes_, slicePipes_})
-        for (int i = 0; i < 2; ++i)
-            if (arr[i]) SDL_ReleaseGPUGraphicsPipeline(d, arr[i]), arr[i] = nullptr;
+    for (auto& pipe : meshPipes_)
+        if (pipe) SDL_ReleaseGPUGraphicsPipeline(d, pipe), pipe = nullptr;
+    for (auto& pipe : slicePipes_)
+        if (pipe) SDL_ReleaseGPUGraphicsPipeline(d, pipe), pipe = nullptr;
     gpu_ = nullptr;
     ready_ = false;
 }
@@ -898,6 +915,8 @@ void Trees::plan(const std::vector<Cell>& cells, V2 cam, double camZ, const doub
     uint32_t args[kArgs] = {};
     for (size_t v = 0; v < vars_.size(); ++v) {
         args[v * 5 + 0] = vars_[v].indices, args[v * 5 + 2] = vars_[v].firstIndex, args[v * 5 + 3] = (uint32_t)vars_[v].baseVertex;
+        uint32_t* sa = args + kSolidArgs + v * 5;
+        sa[0] = vars_[v].indices, sa[2] = vars_[v].firstIndex, sa[3] = (uint32_t)vars_[v].baseVertex;
     }
     args[40] = 4 * 6;  // four planes, two triangles each
     args[44] = 2 * 6;
@@ -905,6 +924,7 @@ void Trees::plan(const std::vector<Cell>& cells, V2 cam, double camZ, const doub
     gpu_->uploadBuffer(args_, args, sizeof(args));
     for (int q = 0; q < 5; ++q)
         for (int i = 0; i < 4; ++i) cu_.planes[q][i] = (float)planes[q][i];
+    cu_.cam[0] = std::min(p.opaqueFrom, p.meshDist), cu_.cam[1] = (float)solidBase();
     cu_.lod[0] = p.meshDist, cu_.lod[1] = std::max(p.meshDist, p.slice8Dist), cu_.lod[2] = std::max(p.slice8Dist, p.maxDist), cu_.lod[3] = p.lodJitter;
     cu_.cap[0] = kMeshCap, cu_.cap[1] = kSlice8Cap, cu_.cap[2] = kSlice4Cap, cu_.cap[3] = (uint32_t)vars_.size();
     for (size_t v = 0; v < vars_.size(); ++v) cu_.bounds[v][0] = vars_[v].height, cu_.bounds[v][1] = vars_[v].radius;
@@ -948,7 +968,7 @@ bool Trees::readCounts(uint32_t out[4]) {
     SDL_WaitForGPUFences(d, true, &f, 1);
     SDL_ReleaseGPUFence(d, f);
     const auto* a = (const uint32_t*)SDL_MapGPUTransferBuffer(d, tb, false);
-    for (size_t v = 0; v < vars_.size(); ++v) out[0] += a[v * 5 + 1];
+    for (size_t v = 0; v < vars_.size(); ++v) out[0] += a[v * 5 + 1] + a[kSolidArgs + v * 5 + 1];
     out[1] = a[41], out[2] = a[45], out[3] = a[49];
     SDL_UnmapGPUTransferBuffer(d, tb);
     SDL_ReleaseGPUTransferBuffer(d, tb);
@@ -991,6 +1011,22 @@ void Trees::draw(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float
             SDL_DrawGPUIndexedPrimitivesIndirect(pass, args_, (uint32_t)(v * 5 * sizeof(uint32_t)), 1);
         }
     }
+    // Far models' leaf cards solid (no cut-out, no alpha to coverage: no discard in the shader).
+    if (SDL_GPUGraphicsPipeline* pipe = p.opaqueFrom < p.meshDist ? meshPipe(wire, true) : nullptr) {
+        SDL_BindGPUGraphicsPipeline(pass, pipe);
+        SDL_GPUBufferBinding vbb{vb_, 0};
+        SDL_BindGPUVertexBuffers(pass, 0, &vbb, 1);
+        SDL_GPUBufferBinding ibb{ib_, 0};
+        SDL_BindGPUIndexBuffer(pass, &ibb, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        SDL_BindGPUVertexStorageBuffers(pass, 0, &insts_, 1);
+        SDL_BindGPUFragmentSamplers(pass, 0, &leafTex, 1);
+        SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof(fu));
+        for (size_t v = 0; v < vars_.size(); ++v) {
+            gu.draw[0] = (float)(solidBase() + v * kMeshCap), gu.draw[1] = p.leafRound, gu.draw[2] = (float)time_, gu.draw[3] = p.sway;
+            SDL_PushGPUVertexUniformData(cmd, 0, &gu, sizeof(gu));
+            SDL_DrawGPUIndexedPrimitivesIndirect(pass, args_, (uint32_t)((kSolidArgs + v * 5) * sizeof(uint32_t)), 1);
+        }
+    }
     // The slices: four planes, then two.
     if (SDL_GPUGraphicsPipeline* pipe = slicePipe(wire)) {
         SDL_BindGPUGraphicsPipeline(pass, pipe);
@@ -1030,6 +1066,7 @@ void Trees::ui() {
     ImGui::SliderFloat("stand size (m)", &p.standScale, 20.0f, 2000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
     ImGui::SeparatorText("detail");
     ImGui::SliderFloat("model out to (m)", &p.meshDist, 0.0f, 500.0f, "%.0f");
+    ImGui::SliderFloat("solid leaves from (m)", &p.opaqueFrom, 0.0f, 500.0f, "%.0f");
     ImGui::SliderFloat("four planes out to (m)", &p.slice8Dist, 0.0f, 3000.0f, "%.0f");
     ImGui::SliderFloat("two planes out to (m)", &p.slice4Dist, 0.0f, 3000.0f, "%.0f");
     ImGui::SliderFloat("billboards out to (m)", &p.maxDist, 100.0f, 3000.0f, "%.0f");
@@ -1068,7 +1105,7 @@ struct TreeField { const char* name; float* f; bool* b; };
 std::vector<TreeField> treeFields(TreeParams& p) {
     return {{"on", nullptr, &p.on}, {"spacing", &p.spacing, nullptr}, {"density", &p.density, nullptr}, {"minCover", &p.minCover, nullptr},
             {"clearance", &p.clearance, nullptr}, {"size", &p.size, nullptr}, {"sizeVar", &p.sizeVar, nullptr},
-            {"standScale", &p.standScale, nullptr}, {"meshDist", &p.meshDist, nullptr}, {"slice8Dist", &p.slice8Dist, nullptr},
+            {"standScale", &p.standScale, nullptr}, {"meshDist", &p.meshDist, nullptr}, {"opaqueFrom", &p.opaqueFrom, nullptr}, {"slice8Dist", &p.slice8Dist, nullptr},
             {"maxDist", &p.maxDist, nullptr}, {"slice4Dist", &p.slice4Dist, nullptr}, {"lodJitter", &p.lodJitter, nullptr}, {"leafR", &p.leafColor[0], nullptr},
             {"leafG", &p.leafColor[1], nullptr}, {"leafB", &p.leafColor[2], nullptr}, {"barkR", &p.barkColor[0], nullptr},
             {"barkG", &p.barkColor[1], nullptr}, {"barkB", &p.barkColor[2], nullptr}, {"sliceBrightness", &p.sliceBrightness, nullptr},

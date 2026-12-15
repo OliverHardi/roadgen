@@ -20,7 +20,18 @@
 //  - merge (W4-1) before an entrance ramp joins; the exit's speed (W13-2)
 //    on an exit ramp past its gore;
 //  - stop (R1-1) at each junction leg that stops; "stop ahead" (W3-1)
-//    before it on highways.
+//    before it on highways; yield (R1-2) at a roundabout's entries and
+//    "roundabout ahead" (W2-6) before them; "signal ahead" (W3-3) before a
+//    signalized junction; on highways, a side road (W2-2) or crossroad
+//    (W2-1) ahead where the road carries on through a junction;
+//  - an exit ramp's end at its junction: do not enter (R5-1) both sides
+//    of its mouth, facing the junction, and wrong way (R5-1a) both sides
+//    50 m up it;
+//  - two tight curves less than 600 ft apart one way then the other: one
+//    reverse turn / curve sign (W1-3 / W1-4) ahead of them for both;
+//  - lane ends (W4-2) before a lane drops; divided highway (W6-1) before
+//    a median opens and its end (W6-2) before it closes;
+//  - deer crossing (W11-3) now and then on country roads in the woods.
 // Not on a bridge or in a tunnel, by an abutment, in a junction or along a
 // gore (a sign moves along the road to find room, else there's none); a
 // direction's signs keep 30 m apart.
@@ -50,11 +61,18 @@ static_assert(sizeof(SignVtx) == 20);
 // The atlas picture's path (assets/signs/atlas.png).
 std::string signAtlasPng();
 
+// A junction leg on a road, and what its junction is.
+struct SignLeg {
+    IxLegGeom g;
+    IxControl control;
+    IxFamily family;
+    std::vector<V2> others;  // the directions of its junction's legs on other roads (away from it)
+};
+
 // The road's signs: posts into B (the road mesh), panels as SignVtx
-// triangles into `panels` (from B's origin). `stops`: the junction legs on
-// this road that stop.
+// triangles into `panels` (from B's origin). `legs`: its junction legs.
 void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const Stamp& st,
                     const std::vector<std::pair<double, double>>& ranges, const std::vector<GoreSpan>& spans, const std::vector<Gore>& gores,
-                    const std::vector<IxLegGeom>& stops, Builder& B, std::vector<uint8_t>& panels, int lod);
+                    const std::vector<SignLeg>& legs, Builder& B, std::vector<uint8_t>& panels, int lod);
 
 }  // namespace rg

@@ -187,6 +187,51 @@ Img mirror(const Img& m) {
     return toCell(o);
 }
 
+// E5-1 exit gore sign (48 x 36 in): white EXIT over an arrow up and to the
+// right (or left), on green inside a white border. The lettering is
+// E5-2's EXIT (black on orange there).
+Img exitGore(bool left) {
+    const Img e = load("warning caution danger/E5-2.png");
+    const Box eb = bbox(e, {0, 0, e.w - 1, e.h - 1}, kOpaque);
+    const int ex0 = eb.x0 + (eb.x1 - eb.x0) / 12, ex1 = eb.x1 - (eb.x1 - eb.x0) / 12;
+    const auto lines = rowRuns(e, ex0, ex1, eb.y0 + (eb.y1 - eb.y0) / 12, eb.y1 - (eb.y1 - eb.y0) / 12, kDark, 12);
+    const Box tb = bbox(e, {ex0, lines.front().first, ex1, lines.front().second}, kDark);  // EXIT
+    Img o;
+    o.w = kSrc, o.h = kSrc * 3 / 4;
+    o.px.assign((size_t)o.w * o.h * 4, 0.0f);
+    const double H = o.h, W = o.w, r = 0.06 * H, bw = 0.025 * H, bi = 0.045 * H;  // corner radius, border width, its inset
+    const float green[3] = {0.0f, 0.42f, 0.25f};
+    // EXIT: its height 0.3 H, centred, its top at 0.12 H.
+    const double th = 0.30 * H, k = th / (tb.y1 - tb.y0 + 1), tw = (tb.x1 - tb.x0 + 1) * k, tx = 0.5 * (W - tw), ty = 0.12 * H;
+    // Rounded rectangle: distance inside its edge (> 0 inside).
+    auto inside = [&](double x, double y, double inset) {
+        const double R = std::max(0.0, r - inset), x0 = inset + R, x1 = W - inset - R, y0 = inset + R, y1 = H - inset - R;
+        const double dx = std::max({x0 - x, 0.0, x - x1}), dy = std::max({y0 - y, 0.0, y - y1});
+        return R - std::sqrt(dx * dx + dy * dy);
+    };
+    // The arrow: along d (up right), centred at (0.5 W, 0.7 H).
+    const double ax = 0.5 * W, ay = 0.69 * H, s = 0.36 * H;
+    for (int y = 0; y < o.h; ++y)
+        for (int x = 0; x < o.w; ++x) {
+            const double X = x + 0.5, Y = y + 0.5;
+            if (inside(X, Y, 0) < 0) continue;
+            float* p = o.at(x, y);
+            p[3] = 1;
+            const bool border = inside(X, Y, bi - bw) >= 0 && inside(X, Y, bi) < 0;
+            double white = border ? 1 : 0;
+            if (X >= tx && X < tx + tw && Y >= ty && Y < ty + th) {
+                const double sx = tb.x0 + (X - tx) / k, sy = tb.y0 + (Y - ty) / k;
+                float q[4] = {sample(e, sx, sy, 0), sample(e, sx, sy, 1), sample(e, sx, sy, 2), 1};
+                white = std::max(white, (double)std::clamp((0.45f - lum(q)) / 0.35f, 0.0f, 1.0f));  // (the orange isn't)
+            }
+            const double Xa = left ? W - X : X;  // (the arrow mirrored, not the lettering)
+            const double a = ((Xa - ax) - (Y - ay)) / std::sqrt(2.0) / s, b = ((Xa - ax) + (Y - ay)) / std::sqrt(2.0) / s;  // along, across (units of s)
+            if ((a > -0.55 && a < 0.1 && std::abs(b) < 0.11) || (a >= 0.1 && a < 0.55 && std::abs(b) < (0.55 - a) * 0.75)) white = 1;
+            for (int c = 0; c < 3; ++c) p[c] = (float)(green[c] * (1 - white) + white);
+        }
+    return o;
+}
+
 }  // namespace
 
 int main() {
@@ -202,6 +247,23 @@ int main() {
         {"W4-1R", "turns curves intersections lanes/W4-1R.png"},
         {"W8-13", "warning caution danger/W8-13.png"},
         {"W3-1", "warning caution danger/W3-1.png"},
+        {"R1-2", "warning caution danger/R1-2.png"},
+        {"R5-1", "warning caution danger/R5-1.png"},
+        {"R5-1a", "warning caution danger/R5-1a.png"},
+        {"W2-1", "turns curves intersections lanes/W2-1.png"},
+        {"W2-2L", "turns curves intersections lanes/W2-2L.png"},
+        {"W2-2R", "turns curves intersections lanes/W2-2R.png"},
+        {"W2-6", "turns curves intersections lanes/W2-6.png"},
+        {"W3-3", "warning caution danger/W3-3.png"},
+        {"W4-2L", "turns curves intersections lanes/W4-2L.png"},
+        {"W4-2R", "turns curves intersections lanes/W4-2R.png"},
+        {"W6-1", "warning caution danger/W6-1.png"},
+        {"W6-2", "turns curves intersections lanes/W6-2.png"},
+        {"W1-3L", "turns curves intersections lanes/W1-3L.png"},
+        {"W1-3R", "turns curves intersections lanes/W1-3R.png"},
+        {"W1-4L", "turns curves intersections lanes/W1-4L.png"},
+        {"W1-4R", "turns curves intersections lanes/W1-4R.png"},
+        {"W11-3", "Animal crossing/W11-3.png"},
     };
     for (int v = 10; v <= 50; v += 5) list.push_back({"W13-1P-" + std::to_string(v), "Speed/Advisory_Curve_Speed_English_" + std::to_string(v) + ".png"});
     for (int v = 20; v <= 55; v += 5) list.push_back({"W13-2-" + std::to_string(v), "Speed/Advisory_Exit_Speed_English_" + std::to_string(v) + ".png"});
@@ -209,6 +271,9 @@ int main() {
     for (auto& [name, src] : list) cells.push_back({name, toCell(whiteField(load(src)))});
     // (No W1-8L among them: the right one mirrored. CW1-8L/R are the orange work zone ones.)
     cells.insert(cells.begin() + 1, {"W1-8L", mirror(whiteField(load("turns curves intersections lanes/W1-8R.png")))});
+    // (Made here: none among them.)
+    cells.push_back({"E5-1R", toCell(exitGore(false))});
+    cells.push_back({"E5-1L", toCell(exitGore(true))});
     for (int v = 25; v <= 70; v += 5) cells.push_back({"R2-1-" + std::to_string(v), toCell(speedLimit(v))});
 
     const int rows = ((int)cells.size() + kCols - 1) / kCols, W = kCols * kCell, H = rows * kCell;
