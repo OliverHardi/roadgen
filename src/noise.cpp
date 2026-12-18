@@ -135,6 +135,16 @@ double wildMask(const TerrainParams& p, uint64_t s, double x, double y) {
 }
 }  // namespace
 
+double Terrain::riverBase(double x, double y) const {
+    const uint64_t ts = seed;
+    const double wx = x + 6000.0 * fbm(x / 30000.0, y / 30000.0, hashCombine(ts, 1), 3);
+    const double wy = y + 6000.0 * fbm(x / 30000.0 + 7.31, y / 30000.0 - 3.17, hashCombine(ts, 2), 3);
+    const double cont = fbm(wx / 110000.0, wy / 110000.0, hashCombine(ts, 3), 4);
+    const double mountain = smoothstep(-0.05, 0.35, fbm(wx / 50000.0, wy / 50000.0, hashCombine(ts, 5), 3) + 0.3 * cont);
+    const double hills = fbm(wx / 4200.0, wy / 4200.0, hashCombine(ts, 4), 2);
+    return 190.0 + 620.0 * cont + p.relief * 0.5 * hills * (140.0 + 320.0 * mountain) - 12.0;
+}
+
 Terrain::River Terrain::river(double x, double y, int layer) const {
     River r;
     const double sc = layer ? p.bigRiverScale : p.riverScale, width = layer ? p.bigRiverWidth : p.riverWidth;
@@ -146,9 +156,11 @@ Terrain::River Terrain::river(double x, double y, int layer) const {
     // near it: tight pinched bends, no knots).
     const double f = layer ? 3.0 : 1.0;
     const double ma = 1100.0 * f, ml = 2800.0 * f, wa = 120.0 * f, wl = 800.0 * f;
-    const double mx = x + ma * gradientNoise(x / ml, y / ml, hashCombine(s, 70)) + wa * gradientNoise(x / wl, y / wl, hashCombine(s, 74));
-    const double my = y + ma * gradientNoise(x / ml + 4.7, y / ml - 1.3, hashCombine(s, 71)) + wa * gradientNoise(x / wl - 2.9, y / wl + 6.1, hashCombine(s, 75));
+    auto warpX = [&](double x, double y) { return x + ma * gradientNoise(x / ml, y / ml, hashCombine(s, 70)) + wa * gradientNoise(x / wl, y / wl, hashCombine(s, 74)); };
+    auto warpY = [&](double x, double y) { return y + ma * gradientNoise(x / ml + 4.7, y / ml - 1.3, hashCombine(s, 71)) + wa * gradientNoise(x / wl - 2.9, y / wl + 6.1, hashCombine(s, 75)); };
+    const double mx = warpX(x, y), my = warpY(x, y);
     const uint64_t fs = hashCombine(s, 72);
+    auto field = [&](double x, double y) { return fbm(warpX(x, y) / sc, warpY(x, y) / sc, fs, 3); };
     const double v = fbm(mx / sc, my / sc, fs, 3);
     const double av = std::abs(v);
     // Influence ends well before |v| = 0.2 (cheap rejection for most points).
@@ -175,19 +187,35 @@ Terrain::River Terrain::river(double x, double y, int layer) const {
     // Width: at least a third of the widest away from the ends (which narrow
     // to nothing with the fade).
     r.hw = 0.5 * width * (0.35 + 0.65 * wet) * smoothstep(0.0, 0.3, wet);
+    // The point on the centre line across from here: two Newton steps on the
+    // field as the world has it (through the warp, which stretches it a lot),
+    // so all of a cross-section finds the same point and the surface, set by
+    // that point alone, lies level across the river.
+    double cx = x, cy = y, fv = v, wgx = 0, wgy = 0;
+    for (int it = 0; it < 2; ++it) {
+        if (it) fv = field(cx, cy);
+        wgx = (field(cx + e, cy) - fv) / e;
+        wgy = (field(cx, cy + e) - fv) / e;
+        const double g2 = std::max(wgx * wgx + wgy * wgy, 1e-12);
+        const double gl = std::sqrt(g2);
+        const double st = std::clamp(fv / gl, -(r.d + 50.0), r.d + 50.0);  // (no step past the river's reach)
+        cx -= st * wgx / gl;
+        cy -= st * wgy / gl;
+    }
+    {
+        const double gl = std::max(std::hypot(wgx, wgy), 1e-9);
+        r.tx = -wgy / gl;  // (along the line: which way is downstream is the surface's business)
+        r.ty = wgx / gl;
+    }
     // The surface: the continent's level plus part of the big hills (two
-    // octaves), smooth along the river and across it ...
-    const double hills = fbm(wx / 4200.0, wy / 4200.0, hashCombine(ts, 4), 2);
-    r.z = 190.0 + 620.0 * cont + p.relief * 0.5 * hills * (140.0 + 320.0 * mountain) - 12.0;
+    // octaves), smooth along the river and level across it ...
+    r.z = riverBase(cx, cy);
     // ... but never over the land by the river: under the lowest of the land
-    // on its centre line here (one Newton step onto the line) and just past
-    // both banks. (Those points move smoothly with
-    // (x, y), so the surface stays level across the river.) The river is cut
+    // on its centre line there and just past both banks. The river is cut
     // into the land, never banked up above it.
     {
-        const double g2 = std::max(gx * gx + gy * gy, (0.4 / sc) * (0.4 / sc)), gl = std::sqrt(g2);
-        const double cx = x - v * gx / g2, cy = y - v * gy / g2;
-        const double nx = gx / gl, ny = gy / gl, a = r.hw + 15.0;
+        const double gl = std::max(std::hypot(wgx, wgy), 1e-9);
+        const double nx = wgx / gl, ny = wgy / gl, a = r.hw + 15.0;
         double low = shape(cx, cy, nullptr);
         low = std::min(low, shape(cx + nx * a, cy + ny * a, nullptr));
         low = std::min(low, shape(cx - nx * a, cy - ny * a, nullptr));
@@ -212,13 +240,17 @@ void Terrain::rivers(double x, double y, River out[2]) const {
 
 namespace {
 // The water surface given the rivers at a point (see Terrain::water).
-double waterOver(const Terrain::River* rs, double sea, double pad, double minWidth) {
+double waterOver(const Terrain::River* rs, double sea, double pad, double minWidth, V2* along = nullptr, bool* padding = nullptr) {
     double w = sea;
+    if (along) *along = {0, 0};
+    if (padding) *padding = false;
     for (int i = 0; i < 2; ++i) {
         const Terrain::River& r = rs[i];
         if (r.k <= 0.0 || r.hw <= 0.0 || 2.0 * r.hw < minWidth || r.d >= r.hw + pad) continue;
         // Flat out to the padding (the banks stand above it: rivers never
         // raise the ground), so the water's mesh stays level at its edges.
+        if (r.z > w && along) *along = {r.tx, r.ty};
+        if (r.z > w && padding) *padding = r.d > r.hw;
         w = std::max(w, r.z);
     }
     return w;
@@ -230,6 +262,15 @@ double Terrain::water(double x, double y, double pad, double minWidth) const {
     River rs[2];
     rivers(x, y, rs);
     return waterOver(rs, waterLevel, pad, minWidth);
+}
+
+double Terrain::water(double x, double y, double pad, double minWidth, V2* along, bool* padding) const {
+    *along = {0, 0};
+    *padding = false;
+    if (!p.rivers) return waterLevel;
+    River rs[2];
+    rivers(x, y, rs);
+    return waterOver(rs, waterLevel, pad, minWidth, along, padding);
 }
 
 double Terrain::roadWater(double x, double y) const { return water(x, y, 0.0, kBridgeRiverWidth); }

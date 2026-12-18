@@ -43,7 +43,7 @@ struct Terrain {
     // The river at (x, y), if any (a pure function like the rest: no
     // network). d: distance from its centre line (m); hw: half width (0:
     // none); z: its surface; k: how much it shapes the ground (0..1).
-    struct River { double d = 1e9, hw = 0, z = 0, k = 0; };
+    struct River { double d = 1e9, hw = 0, z = 0, k = 0, tx = 0, ty = 0; };  // (tx, ty): along the channel, either way
     // layer 0: rivers and streams, 1: the big rivers.
     River river(double x, double y, int layer) const;
     // Both layers, a small river's level easing down to a big one's where
@@ -76,6 +76,12 @@ struct Terrain {
     // past a river's edge; minWidth: ignore narrower rivers (streams).
     double water(double x, double y, double pad = 0.0, double minWidth = 0.0) const;
     double water(V2 q, double pad = 0.0, double minWidth = 0.0) const { return water(q.x, q.y, pad, minWidth); }
+    // ... and the direction along the river whose surface that is (either
+    // way; zero on the sea), and whether that's its padding (past its edge).
+    double water(double x, double y, double pad, double minWidth, V2* along, bool* padding) const;
+    // A river's level before the land caps it (the continent's and the big
+    // hills', smooth over kilometres): which way, and how fast, rivers run.
+    double riverBase(double x, double y) const;
     // ... what roads must bridge: the sea, lakes and rivers, not streams.
     double roadWater(double x, double y) const;
     double roadWater(V2 q) const { return roadWater(q.x, q.y); }

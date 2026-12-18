@@ -16,6 +16,7 @@
 // Everything is drawn camera-relative (positions as offsets from the camera,
 // computed in double), with reversed-Z and an infinite far plane.
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -25,6 +26,12 @@
 #include "gores.hpp"
 #include "gpu.hpp"
 #include "scatter.hpp"
+#include "shadows.hpp"
+#include "water.hpp"
+#include "rays.hpp"
+#include "ssao.hpp"
+#include "windlines.hpp"
+#include "sky.hpp"
 #include "trees.hpp"
 #include "intersections.hpp"
 #include "noise.hpp"
@@ -53,13 +60,40 @@ public:
     void update(const Terrain& T, Workers& workers, uint64_t frame, double aspect, const std::vector<RoadRef>& roads,
                 const std::vector<Intersection>& intersections);
     // After Gpu::flushUploads, before the render pass: compute work (grass).
-    void prepare(SDL_GPUCommandBuffer* cmd);
+    void prepare(SDL_GPUCommandBuffer*& cmd);
+    // The lit shaders' shadow block: the sun's, the clouds', TAA's jitter.
+    void fillLit(Shadows::U& u) const;
+    // Profiling (main.cpp --profile): between passes, profMark submits what's
+    // recorded, waits for it and times it (cmd a new one after); in the
+    // opaque pass, profSplit also ends the pass and begins it again (returned).
+    std::function<void(SDL_GPUCommandBuffer*&, const char*)> profMark;
+    std::function<SDL_GPURenderPass*(SDL_GPUCommandBuffer*&, const char*)> profSplit;
     // Inside a render pass with a depth target (cleared to 0: reversed-Z).
-    void render(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass);
+    // The 3D scene: the opaque pass (colour and distance targets), then `next`
+    // ends it and begins the see-through one (water, wires), which it returns.
+    // endOpaque: ends the opaque pass (its colour and distances resolved);
+    // beginSeeThrough: begins the see-through one (the water's reflections
+    // are traced in a pass of their own between).
+    void render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const std::function<void()>& endOpaque,
+                const std::function<SDL_GPURenderPass*()>& beginSeeThrough);
+    // The opaque pass's colour and distances, resolved (main.cpp), for the water.
+    void setScene(Gpu& gpu, SDL_GPUTexture* color, SDL_GPUTexture* dist, uint32_t w, uint32_t h);
 
     Scatter grass;    // grass tufts (scatter.hpp); its tuning in grass.p
     Scatter flowers;  // wildflowers, the same system; on the grass mask
     Trees trees;      // the woods' trees (trees.hpp); placed per 128 m cell on the workers
+    Sky sky;          // the sky, the time of day, the clouds (sky.hpp); its light and fog for every shader
+    Shadows shadows;  // the sun's shadows near the camera (shadows.hpp)
+    Water water;      // the water's look (water.hpp)
+    Rays rays;        // light shafts (rays.hpp)
+    Ssao ssao;        // ambient occlusion (ssao.hpp)
+    WindLines windLines;  // streaks in the air: the wind, and speed (windlines.hpp)
+    // The light shafts onto the scene (after the see-through pass; hdr is w x h).
+    void renderRays(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* hdr, uint32_t w, uint32_t h);
+    // The opaque colour (setScene's), w x h, copied into target with ambient occlusion, after the
+    // opaque pass (only without MSAA: ssao.hpp); taa: TAA blends the frames. False: not drawn
+    // (off), the copy is the caller's.
+    bool renderAo(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, uint32_t w, uint32_t h, bool taa);
 
     using Earthworks = rg::Earthworks;
     Earthworks earthworks;
@@ -149,7 +183,7 @@ private:
     struct Portal { V2 c, dir; double roof, hw, rise, wall, grade, bank; };  // roof: the crown; grade into the tunnel, bank: rise per m to its left
     std::vector<Portal> portals_;
     uint64_t stampSerial_ = 0, lastPlan_ = 0;
-    struct TileResult { uint64_t gen; TileKey key; std::vector<float> h, forest, water; float zmin, zmax; bool wet; std::vector<uint8_t> grass, canopy, cover; std::vector<uint16_t> slope; };
+    struct TileResult { uint64_t gen; TileKey key; std::vector<float> h, forest, water, flow; float zmin, zmax; bool wet; std::vector<uint8_t> grass, canopy, cover; std::vector<uint16_t> slope; };
     struct NodeDraw { TileKey key; int layer; double ox, oy, size; int level; int quadrant; bool wet; };  // quadrant -1 = whole
 
     bool selectNode(int level, int64_t x, int64_t y, const double planes[6][4]);
@@ -172,13 +206,26 @@ private:
 
     Gpu* gpu_ = nullptr;
     SDL_GPUGraphicsPipeline* terrainFastPipe_ = nullptr;  // (nodes with no tunnel opening: no discard)
+    SDL_GPUTexture *sceneColor_ = nullptr, *sceneDist_ = nullptr;
+    SDL_GPUGraphicsPipeline *terrainShadowPipe_ = nullptr, *roadShadowPipe_ = nullptr, *signShadowPipe_ = nullptr;  // into the shadow maps
+    // In view, or (with shadows) its shadow may be: the box swept away from the sun.
+    bool seenOrCasts(const double planes[6][4], double x0, double y0, double z0, double x1, double y1, double z1) const;
+    void renderShadows(SDL_GPUCommandBuffer* cmd);
     SDL_GPUGraphicsPipeline *terrainPipe_ = nullptr, *terrainWirePipe_ = nullptr, *roadPipe_ = nullptr, *roadWirePipe_ = nullptr;
     SDL_GPUGraphicsPipeline *waterPipe_ = nullptr, *waterWirePipe_ = nullptr, *powerWirePipe_ = nullptr, *signPipe_ = nullptr;
+    SDL_GPUGraphicsPipeline* waterTracePipe_ = nullptr;  // the reflections, at half the resolution (water.frag:TRACE)
+    SDL_GPUTexture* ssr_ = nullptr;                      // ... traced: RGBA16F, half the target's size (premultiplied, weight)
+    uint32_t ssrW_ = 0, ssrH_ = 0;
     SDL_GPUTexture* signAtlas_ = nullptr;  // assets/signs/atlas.png
     SDL_GPUSampler* signSampler_ = nullptr;
     bool loadSignAtlas();
     SDL_GPUSampler* nearest_ = nullptr;
     SDL_GPUTexture *grassDiff_ = nullptr, *grassNrm_ = nullptr;  // the ground textures (mipmapped)
+    // The canopy's texture (made at start, makeCanopyTexture): the woods from
+    // above, 1024 m across tiling (crownSize 8 m), mipmapped: colour (a
+    // multiplier on the canopy's colour, halved) and normals (world: x, y up).
+    SDL_GPUTexture *canopyCol_ = nullptr, *canopyNrm_ = nullptr;
+    bool makeCanopyTexture();
     SDL_GPUSampler* repeat_ = nullptr;                             // trilinear, anisotropic (4x), wrapping: the ground's colour
     SDL_GPUSampler* repeatPlain_ = nullptr;                        // trilinear, wrapping: its variation, normals
     float grassMean_[4] = {0.5f, 0.5f, 0.5f, 1};                   // the diffuse texture's mean colour
@@ -249,6 +296,19 @@ private:
     void updateTrees(const double planes[6][4], const float wind[4]);
 
     float viewProj_[16] = {};
+    float viewProjFlat_[16] = {};
+public:
+    const float* viewProj() const { return viewProj_; }  // (camera-relative; with the jitter)
+    const float* viewProjFlat() const { return viewProjFlat_; }  // (... without it)
+    const double* camF() const { return skyF_; }  // the camera's forward, right / fx, up / fy (the sky's)
+    const double* camR() const { return skyR_; }
+    const double* camU() const { return skyU_; }
+    float jitter[2] = {0, 0};  // the projection's sub-pixel offset this frame (NDC; TAA, taa.hpp), set before update
+    bool temporal = false;     // TAA on: the shadows' filter, the reflections take fewer looks, jittered (it blends them)
+private:
+    double skyF_[3] = {1, 0, 0}, skyR_[3] = {0, 1, 0}, skyU_[3] = {0, 0, 1};  // camera basis for the sky (right / fx, up / fy)
+    uint64_t skyTicks_ = 0;
+    double aspect_ = 1.6;
     // The detail relief's parameters this frame (camera xy mod its period, amplitude, range).
     void detailParams(float out[4]) const;
 };

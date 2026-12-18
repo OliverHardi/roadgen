@@ -9,10 +9,11 @@ struct Inst { vec4 p; vec4 q; };
 layout(std430, set = 0, binding = 0) readonly buffer Insts { Inst insts[]; };
 layout(set = 1, binding = 0) uniform G {
     mat4 uViewProj;
-    vec4 uDraw;     // first instance, plane step (1: four planes, 2: two; 0: a billboard), time, sway
+    vec4 uDraw;     // first instance, plane step (1: four planes, 2: two; 0: a billboard; -1: one plane facing the sun), time, sway
     vec4 uWind;
     vec4 uVar[8];   // per variant: crown centre, height
     vec4 uFrame[8]; // per variant: width, height (m), trunk across (0..1), height at the centre (m)
+    vec4 uCurve;    // the Earth's curvature: 1 / 2R times the setting; toward the sun, level (xy, unit; -1's facing)
 };
 layout(location = 0) out vec3 vRel;
 layout(location = 1) out vec3 vNormal;  // the plane's (facing its first picture's direction)
@@ -21,8 +22,18 @@ layout(location = 3) flat out vec4 vInfo;  // plane's direction index (0..3), va
 layout(location = 4) out float vT;
 layout(location = 5) flat out vec2 vTurn;  // (cos, sin)
 layout(location = 6) flat out vec2 vBill;  // billboard (1 / 0), its cross-fade to the next picture (0..1)
+layout(location = 7) out vec2 vCrown;  // where on the crown (tree.frag: its round normal)
 
+// The Earth's curvature: the ground falls away from the camera by d^2 / 2R (126 m at 40 km), times the Sky's curvature setting.
+#define kCurve (uCurve.x)
 void main() {
+    // Facing the sun (the shadow maps): one plane, the tree's picture from the sun's side; the rest of
+    // the draw's planes left as nothing (one point).
+    if (uDraw.y < -0.5 && gl_VertexIndex >= 6) {
+        gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+        vRel = vNormal = vec3(0.0), vUV = vec2(0.0), vInfo = vec4(0.0), vT = 0.0, vTurn = vBill = vCrown = vec2(0.0);
+        return;
+    }
     Inst b = insts[uint(uDraw.x) + uint(gl_InstanceIndex)];
     int var = int(b.q.z);
     const int corner[6] = int[6](0, 1, 2, 2, 1, 3);
@@ -40,7 +51,7 @@ void main() {
     } else {
         // A billboard: turned to the camera (about the trunk); the pictures
         // either side of the view's direction (in the tree's frame), cross-faded.
-        vec2 toCam = -b.p.xy;
+        vec2 toCam = uDraw.y < -0.5 ? uCurve.yz : -b.p.xy;
         float l = length(toCam);
         vec2 w = l > 1e-3 ? toCam / l : vec2(1.0, 0.0);
         d = vec2(cs.x * w.x + cs.y * w.y, -cs.y * w.x + cs.x * w.y);
@@ -58,6 +69,7 @@ void main() {
     float g = uWind.z * uDraw.w * H * 0.1 * (0.55 + 0.45 * sin(uDraw.z * uWind.w * 0.8 + b.q.w * 10.0));
     pos.xy += uWind.xy * g * t * t;
     pos += b.p.xyz;
+    pos.z -= dot(pos.xy, pos.xy) * kCurve;
     vRel = pos;
     vNormal = vec3(cs.x * d.x - cs.y * d.y, cs.y * d.x + cs.x * d.y, 0.0);
     vUV = uv;
@@ -65,5 +77,9 @@ void main() {
     vT = t;
     vTurn = cs;
     vBill = vec2(uDraw.y > 0.5 ? 0.0 : 1.0, fade);
+    // Where on the crown (an ellipsoid round its centre: 0.35 of the pictures'
+    // width across, half the tree's height up), across the plane and up.
+    vec3 cc = uVar[var].xyz;
+    vCrown = vec2((dot(local.xy, r) - dot(cc.xy, r)) / (0.35 * F.x), (local.z - cc.z) / max(0.5 * uVar[var].w, 0.01));
     gl_Position = uViewProj * vec4(pos, 1.0);
 }

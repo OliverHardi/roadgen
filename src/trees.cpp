@@ -15,6 +15,8 @@
 #include "images.hpp"
 #include "imgui.h"
 #include "noise.hpp"
+#include "shadows.hpp"
+#include "sky.hpp"
 #include "router.hpp"
 
 #ifndef RG_ASSET_DIR
@@ -33,12 +35,13 @@ constexpr uint32_t kBillCap = 524288;   // billboards
 constexpr uint32_t kArgs = 96;          // words of indirect draws: models (5 each, from 0), four planes (40), two (44), billboards (48), solid models (5 each, from 52)
 constexpr uint32_t kSolidArgs = 52;
 constexpr uint32_t solidBase() { return kMaxTreeVariants * kMeshCap + kSlice8Cap + kSlice4Cap + kBillCap; }  // the solid models' instances
-constexpr uint32_t kSlots = 2560;       // cells kept on the GPU
+constexpr uint32_t kSlots = 4096;       // cells with trees kept on the GPU (~2.9k within 3 km and its spread)
 constexpr uint32_t kMaxCells = 4096;    // drawn per frame
 // The directions a slice picture faces, by angle (45 degrees apart).
 const char* const kDirs[8] = {"pos_x", "pos_x_pos_y", "pos_y", "neg_x_pos_y", "neg_x", "neg_x_neg_y", "neg_y", "pos_x_neg_y"};
 constexpr uint32_t kSliceW = 512, kSliceH = 1024;  // slice pictures in the array (resampled)
 constexpr uint32_t kLeafW = 768, kLeafH = 1024;    // leaf textures
+constexpr uint32_t kBarkW = 512;                    // bark textures (square)
 
 double smooth(double a, double b, double x) {
     const double t = std::clamp((x - a) / (b - a), 0.0, 1.0);
@@ -46,6 +49,13 @@ double smooth(double a, double b, double x) {
 }
 
 bool boxIn(const double planes[5][4], double x0, double y0, double z0, double x1, double y1, double z1) {
+    // (The Earth's curvature: the shaders lower everything by d^2 / 2R; the box's height range takes that in.)
+    {
+        const double kc = gCurveK;
+        const double nx = x0 > 0 ? x0 : x1 < 0 ? -x1 : 0.0, ny = y0 > 0 ? y0 : y1 < 0 ? -y1 : 0.0;
+        const double fx = std::max(std::abs(x0), std::abs(x1)), fy = std::max(std::abs(y0), std::abs(y1));
+        z0 -= (fx * fx + fy * fy) * kc, z1 -= (nx * nx + ny * ny) * kc;
+    }
     for (int k = 0; k < 5; ++k) {
         const double* p = planes[k];
         const double x = p[0] >= 0 ? x1 : x0, y = p[1] >= 0 ? y1 : y0, z = p[2] >= 0 ? z1 : z0;
@@ -171,7 +181,8 @@ void uploadCutout(Gpu& gpu, SDL_GPUTexture* tex, uint32_t w, uint32_t h, uint32_
 // Vertex: position (z up), normal, uv, part (0 bark, 1 leaves), height up the tree (0..1).
 struct TreeVertex { float pos[3], n[3], uv[2], part, t; };
 
-struct Material { bool textured = false; std::string map; };
+// Leaves: a material with a cut-out (map_d) or named for leaves; anything else is bark, its own textures or not.
+struct Material { bool textured = false, cutout = false; std::string map, bump; };
 
 std::map<std::string, Material> loadMtl(const fs::path& path) {
     std::map<std::string, Material> out;
@@ -184,7 +195,12 @@ std::map<std::string, Material> loadMtl(const fs::path& path) {
         if (tag == "newmtl") {
             ls >> cur;
             out[cur] = {};
-        } else if (tag == "map_Kd" && !cur.empty()) {
+            std::string lc = cur;
+            for (char& ch : lc) ch = (char)std::tolower((unsigned char)ch);
+            out[cur].cutout = lc.find("leaf") != std::string::npos || lc.find("leaves") != std::string::npos;
+        } else if (tag == "map_d" && !cur.empty()) {
+            out[cur].cutout = true;
+        } else if ((tag == "map_Kd" || tag == "map_Bump" || tag == "bump" || tag == "norm") && !cur.empty()) {
             std::string rest;
             std::getline(ls, rest);
             // (options such as -bm 1 before the file name: the name is what's after them)
@@ -197,8 +213,8 @@ std::map<std::string, Material> loadMtl(const fs::path& path) {
                 rest.erase(0, rest.find_first_not_of(" \t"));
             }
             while (!rest.empty() && std::isspace((unsigned char)rest.back())) rest.pop_back();
-            out[cur].textured = true;
-            out[cur].map = rest;
+            if (tag == "map_Kd") out[cur].textured = true, out[cur].map = rest;
+            else out[cur].bump = rest;
         }
     }
     return out;
@@ -215,7 +231,8 @@ std::string findMap(const std::string& map, const fs::path& dir, const fs::path&
     return {};
 }
 
-bool readObj(const fs::path& path, std::vector<TreeVertex>& verts, std::vector<uint32_t>& idx, std::string& leafMap) {
+bool readObj(const fs::path& path, std::vector<TreeVertex>& verts, std::vector<uint32_t>& idx, std::string& leafMap, std::string& barkMap,
+             std::string& barkNrm, std::string& leafNrm) {
     std::ifstream in(path);
     if (!in) return false;
     std::map<std::string, Material> mtl;
@@ -237,8 +254,9 @@ bool readObj(const fs::path& path, std::vector<TreeVertex>& verts, std::vector<u
             std::string name;
             ls >> name;
             auto it = mtl.find(name);
-            part = it != mtl.end() && it->second.textured ? 1 : 0;
-            if (part == 1 && leafMap.empty()) leafMap = it->second.map;
+            part = it != mtl.end() && it->second.textured && it->second.cutout ? 1 : 0;
+            if (part == 1 && leafMap.empty()) leafMap = it->second.map, leafNrm = it->second.bump;
+            if (part == 0 && it != mtl.end() && barkMap.empty() && it->second.textured) barkMap = it->second.map, barkNrm = it->second.bump;
         } else if (tag == "v" || tag == "vn") {
             float x, y, z;
             ls >> x >> y >> z;
@@ -288,8 +306,8 @@ bool Trees::loadVariant(const std::string& objPath, const std::string& imgDir, i
                         std::vector<uint32_t>& allIdx, int index) {
     std::vector<TreeVertex> v;
     std::vector<uint32_t> ix;
-    std::string leafMap;
-    if (!readObj(objPath, v, ix, leafMap)) {
+    std::string leafMap, barkMap, barkNrmMap, leafNrmMap;
+    if (!readObj(objPath, v, ix, leafMap, barkMap, barkNrmMap, leafNrmMap)) {
         std::fprintf(stderr, "trees: can't read %s\n", objPath.c_str());
         return false;
     }
@@ -446,6 +464,39 @@ bool Trees::loadVariant(const std::string& objPath, const std::string& imgDir, i
         uploadCutout(*gpu_, sliceAlb_, kSliceW, kSliceH, (uint32_t)(index * 8 + d), alb[d], false);
         uploadCutout(*gpu_, sliceNrm_, kSliceW, kSliceH, (uint32_t)(index * 8 + d), nrm[d], true, &alb[d]);
     }
+    // The bark's own textures, if it names them: tinted so their mean is the
+    // slices' trunk colour (the model and its pictures alike from afar).
+    {
+        const fs::path dir = fs::path(objPath).parent_path();
+        Image ba, bn;
+        const std::string bp = findMap(barkMap, dir, imgDir), np = findMap(barkNrmMap, dir, imgDir);
+        Image white, flat;
+        white.w = white.h = 1, white.channels = 4, white.px = {1, 1, 1, 1};
+        flat.w = flat.h = 1, flat.channels = 4, flat.px = {0.5f, 0.5f, 1.0f, 1.0f};
+        if (!bp.empty() && loadImage(bp, ba)) {
+            double m[3] = {0, 0, 0};
+            const size_t np4 = ba.px.size() / ba.channels;
+            for (size_t i = 0; i < np4; ++i)
+                for (int k = 0; k < 3; ++k) m[k] += ba.px[i * ba.channels + std::min(k, ba.channels - 1)];
+            for (int k = 0; k < 3; ++k) var.barkTint[k] = (float)(var.bark[k] / std::max(1e-3, m[k] / std::max<size_t>(1, np4)));
+            uploadCutout(*gpu_, barkAlb_, kBarkW, kBarkW, (uint32_t)index, ba, false);
+        } else {
+            if (!barkMap.empty()) std::fprintf(stderr, "trees: %s: bark texture '%s' not found\n", var.name.c_str(), barkMap.c_str());
+            for (int k = 0; k < 3; ++k) var.barkTint[k] = var.bark[k];
+            uploadCutout(*gpu_, barkAlb_, kBarkW, kBarkW, (uint32_t)index, white, false);
+        }
+        const bool haveN = !np.empty() && loadImage(np, bn);
+        if (!haveN && !barkNrmMap.empty()) std::fprintf(stderr, "trees: %s: bark normal map '%s' not found\n", var.name.c_str(), barkNrmMap.c_str());
+        uploadCutout(*gpu_, barkNrm_, kBarkW, kBarkW, (uint32_t)index, haveN ? bn : flat, true);
+    }
+    {  // the leaves' normal map (tangent space; flat: none)
+        Image ln, flat;
+        flat.w = flat.h = 1, flat.channels = 4, flat.px = {0.5f, 0.5f, 1.0f, 1.0f};
+        const std::string np = findMap(leafNrmMap, fs::path(objPath).parent_path(), imgDir);
+        const bool haveN = !np.empty() && loadImage(np, ln);
+        if (!haveN && !leafNrmMap.empty()) std::fprintf(stderr, "trees: %s: leaf normal map '%s' not found\n", var.name.c_str(), leafNrmMap.c_str());
+        uploadCutout(*gpu_, leafNrm_, kLeafW, kLeafH, (uint32_t)index, haveN ? ln : flat, true, haveN && haveLeaf ? &li : nullptr);
+    }
     if (haveLeaf) {
         uploadCutout(*gpu_, leafTex_, kLeafW, kLeafH, (uint32_t)index, li, false);
     } else {
@@ -483,6 +534,7 @@ bool Trees::loadAssets() {
     std::sort(typeDirs.begin(), typeDirs.end());
     struct Found { std::string obj, imgs; int type; };
     std::vector<Found> found;
+    std::vector<std::string> typeNames;
     for (const fs::path& td : typeDirs) {
         std::vector<fs::path> objs;
         for (const auto& e : fs::recursive_directory_iterator(td, ec))
@@ -506,17 +558,23 @@ bool Trees::loadAssets() {
             found.push_back({o.string(), imgs, types_});
             any = true;
         }
-        if (any) ++types_;
+        if (any) ++types_, typeNames.push_back(td.filename().string());
     }
     if (found.empty()) return false;
     const uint32_t n = std::max<uint32_t>(2, (uint32_t)found.size());  // (one layer would make a plain 2D texture, not an array)
     leafTex_ = gpu_->texture(kLeafW, kLeafH, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, n, SDL_GPU_SAMPLECOUNT_1,
                              mipLevels(std::max(kLeafW, kLeafH)));
+    leafNrm_ = gpu_->texture(kLeafW, kLeafH, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, n, SDL_GPU_SAMPLECOUNT_1,
+                             mipLevels(std::max(kLeafW, kLeafH)));
     sliceAlb_ = gpu_->texture(kSliceW, kSliceH, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, n * 8,
                               SDL_GPU_SAMPLECOUNT_1, mipLevels(std::max(kSliceW, kSliceH)));
     sliceNrm_ = gpu_->texture(kSliceW, kSliceH, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, n * 8,
                               SDL_GPU_SAMPLECOUNT_1, mipLevels(std::max(kSliceW, kSliceH)));
-    if (!leafTex_ || !sliceAlb_ || !sliceNrm_) return false;
+    barkAlb_ = gpu_->texture(kBarkW, kBarkW, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, n, SDL_GPU_SAMPLECOUNT_1,
+                             mipLevels(kBarkW));
+    barkNrm_ = gpu_->texture(kBarkW, kBarkW, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, n, SDL_GPU_SAMPLECOUNT_1,
+                             mipLevels(kBarkW));
+    if (!leafTex_ || !leafNrm_ || !sliceAlb_ || !sliceNrm_ || !barkAlb_ || !barkNrm_) return false;
     std::vector<float> verts;
     std::vector<uint32_t> idx;
     std::vector<Found> kept;
@@ -526,6 +584,8 @@ bool Trees::loadAssets() {
     // Types renumbered over the variants that loaded.
     typeVariants_.clear();
     int t = -1, lastType = -1;
+    std::vector<int> origType;
+    for (const Variant& v : vars_) origType.push_back(v.type);
     for (size_t i = 0; i < vars_.size(); ++i) {
         if (vars_[i].type != lastType) {
             lastType = vars_[i].type;
@@ -536,6 +596,14 @@ bool Trees::loadAssets() {
         ++typeVariants_.back();
     }
     types_ = (int)typeVariants_.size();
+    // Out in the open: the broadleaf types (folders named oak or birch), else all.
+    allTypes_.clear(), openTypes_.clear();
+    for (int k = 0; k < types_; ++k) {
+        allTypes_.push_back(k);
+        const int orig = origType[(size_t)(typeVariants_[k] >> 8)];
+        const std::string nm = orig < (int)typeNames.size() ? typeNames[orig] : std::string();
+        if (nm.find("oak") != std::string::npos || nm.find("birch") != std::string::npos) openTypes_.push_back(k);
+    }
     vb_ = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)(verts.size() * sizeof(float)));
     ib_ = gpu_->buffer(SDL_GPU_BUFFERUSAGE_INDEX, (uint32_t)(idx.size() * sizeof(uint32_t)));
     if (!vb_ || !ib_) return false;
@@ -579,8 +647,10 @@ SDL_GPUGraphicsPipeline* Trees::meshPipe(bool wire, bool opaque) {
     ci.depth_stencil_state.enable_depth_test = true;
     ci.depth_stencil_state.enable_depth_write = true;
     ci.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
-    ci.target_info.color_target_descriptions = &ct;
-    ci.target_info.num_color_targets = 1;
+    SDL_GPUColorTargetDescription cts[2] = {ct, {}};
+    cts[1].format = kSceneDistFormat;  // (the opaque pass: colour and distance)
+    ci.target_info.color_target_descriptions = cts;
+    ci.target_info.num_color_targets = 2;
     ci.target_info.has_depth_stencil_target = true;
     ci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     slot = SDL_CreateGPUGraphicsPipeline(gpu_->device(), &ci);
@@ -609,8 +679,10 @@ SDL_GPUGraphicsPipeline* Trees::slicePipe(bool wire) {
     ci.depth_stencil_state.enable_depth_test = true;
     ci.depth_stencil_state.enable_depth_write = true;
     ci.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
-    ci.target_info.color_target_descriptions = &ct;
-    ci.target_info.num_color_targets = 1;
+    SDL_GPUColorTargetDescription cts[2] = {ct, {}};
+    cts[1].format = kSceneDistFormat;  // (the opaque pass: colour and distance)
+    ci.target_info.color_target_descriptions = cts;
+    ci.target_info.num_color_targets = 2;
     ci.target_info.has_depth_stencil_target = true;
     ci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     slot = SDL_CreateGPUGraphicsPipeline(gpu_->device(), &ci);
@@ -618,6 +690,83 @@ SDL_GPUGraphicsPipeline* Trees::slicePipe(bool wire) {
     SDL_ReleaseGPUShader(gpu_->device(), v);
     SDL_ReleaseGPUShader(gpu_->device(), f);
     return slot;
+}
+
+SDL_GPUGraphicsPipeline* Trees::shadowPipe(bool slices) {
+    SDL_GPUGraphicsPipeline*& slot = shadowPipes_[slices];
+    if (slot) return slot;
+    SDL_GPUShader* v = gpu_->shader(slices ? "tree_slice.vert" : "tree_mesh.vert");
+    SDL_GPUShader* f = gpu_->shader(slices ? "tree_shadow.frag:SLICES" : "tree_shadow.frag");
+    if (!v || !f) return nullptr;
+    SDL_GPUVertexBufferDescription vb{};
+    vb.slot = 0;
+    vb.pitch = sizeof(TreeVertex);
+    vb.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    const SDL_GPUVertexAttribute at[5] = {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(TreeVertex, pos)},
+                                          {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(TreeVertex, n)},
+                                          {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(TreeVertex, uv)},
+                                          {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, offsetof(TreeVertex, part)},
+                                          {4, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, offsetof(TreeVertex, t)}};
+    SDL_GPUGraphicsPipelineCreateInfo ci{};
+    ci.vertex_shader = v;
+    ci.fragment_shader = f;
+    if (!slices) {
+        ci.vertex_input_state.vertex_buffer_descriptions = &vb;
+        ci.vertex_input_state.num_vertex_buffers = 1;
+        ci.vertex_input_state.vertex_attributes = at;
+        ci.vertex_input_state.num_vertex_attributes = 5;
+    }
+    Shadows::depthOnly(ci);
+    slot = SDL_CreateGPUGraphicsPipeline(gpu_->device(), &ci);
+    if (!slot) std::fprintf(stderr, "trees shadow pipeline: %s\n", SDL_GetError());
+    SDL_ReleaseGPUShader(gpu_->device(), v);
+    SDL_ReleaseGPUShader(gpu_->device(), f);
+    return slot;
+}
+
+void Trees::drawShadow(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float viewProj[16], bool twoPlanes) {
+    if (!planned_ || !p.on) return;
+    struct VertU { float viewProj[16], draw[4], wind[4], var[kMaxTreeVariants][4], frame[kMaxTreeVariants][4], curve[4]; } gu{};
+    gu.curve[0] = (float)gCurveK;
+    std::memcpy(gu.viewProj, viewProj, sizeof(gu.viewProj));
+    std::memcpy(gu.wind, wind_, sizeof(gu.wind));
+    for (size_t v = 0; v < vars_.size(); ++v) {
+        for (int k = 0; k < 3; ++k) gu.var[v][k] = vars_[v].crown[k];
+        gu.var[v][3] = vars_[v].height;
+        std::memcpy(gu.frame[v], vars_[v].frame, sizeof(gu.frame[v]));
+    }
+    SDL_GPUTextureSamplerBinding leafTex{leafTex_, sampler_}, sliceTex{sliceAlb_, sampler_};
+    if (SDL_GPUGraphicsPipeline* pipe = shadowPipe(false)) {
+        SDL_BindGPUGraphicsPipeline(pass, pipe);
+        SDL_GPUBufferBinding vbb{vb_, 0};
+        SDL_BindGPUVertexBuffers(pass, 0, &vbb, 1);
+        SDL_GPUBufferBinding ibb{ib_, 0};
+        SDL_BindGPUIndexBuffer(pass, &ibb, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        SDL_BindGPUVertexStorageBuffers(pass, 0, &insts_, 1);
+        SDL_BindGPUFragmentSamplers(pass, 0, &leafTex, 1);
+        for (int solid = 0; solid < 2; ++solid) {
+            if (solid && !(p.opaqueFrom < p.meshDist)) continue;
+            for (size_t v = 0; v < vars_.size(); ++v) {
+                gu.draw[0] = (float)((solid ? solidBase() : 0) + v * kMeshCap), gu.draw[1] = p.leafRound, gu.draw[2] = (float)time_, gu.draw[3] = p.sway;
+                SDL_PushGPUVertexUniformData(cmd, 0, &gu, sizeof(gu));
+                SDL_DrawGPUIndexedPrimitivesIndirect(pass, args_, (uint32_t)(((solid ? kSolidArgs : 0) + v * 5) * sizeof(uint32_t)), 1);
+            }
+        }
+    }
+    if (SDL_GPUGraphicsPipeline* pipe = shadowPipe(true)) {
+        SDL_BindGPUGraphicsPipeline(pass, pipe);
+        SDL_BindGPUVertexStorageBuffers(pass, 0, &insts_, 1);
+        SDL_BindGPUFragmentSamplers(pass, 0, &sliceTex, 1);
+        // One plane each, facing the sun (seen from it, the crossing planes cast about the same; a quarter of the fill).
+        const double sx = -sweep_[0], sy = -sweep_[1], sl = std::sqrt(sx * sx + sy * sy);
+        gu.curve[1] = sl > 1e-6 ? (float)(sx / sl) : 1.0f, gu.curve[2] = sl > 1e-6 ? (float)(sy / sl) : 0.0f;
+        for (int l = 0; l < (twoPlanes ? 2 : 1); ++l) {
+            gu.draw[0] = (float)(kMaxTreeVariants * kMeshCap + (l >= 1 ? kSlice8Cap : 0));
+            gu.draw[1] = -1.0f, gu.draw[2] = (float)time_, gu.draw[3] = p.sway;
+            SDL_PushGPUVertexUniformData(cmd, 0, &gu, sizeof(gu));
+            SDL_DrawGPUPrimitivesIndirect(pass, args_, (uint32_t)((40 + 4 * l) * sizeof(uint32_t)), 1);
+        }
+    }
 }
 
 bool Trees::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount samples) {
@@ -649,9 +798,9 @@ bool Trees::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount 
 void Trees::shutdown() {
     if (!gpu_) return;
     SDL_GPUDevice* d = gpu_->device();
-    for (SDL_GPUTexture* t : {leafTex_, sliceAlb_, sliceNrm_})
+    for (SDL_GPUTexture* t : {leafTex_, leafNrm_, sliceAlb_, sliceNrm_, barkAlb_, barkNrm_})
         if (t) SDL_ReleaseGPUTexture(d, t);
-    leafTex_ = sliceAlb_ = sliceNrm_ = nullptr;
+    leafTex_ = leafNrm_ = sliceAlb_ = sliceNrm_ = barkAlb_ = barkNrm_ = nullptr;
     if (sampler_) SDL_ReleaseGPUSampler(d, sampler_), sampler_ = nullptr;
     for (SDL_GPUBuffer* b : {vb_, ib_, pool_, cells_, insts_, args_})
         if (b) gpu_->releaseBuffer(b);
@@ -660,6 +809,8 @@ void Trees::shutdown() {
     for (auto& pipe : meshPipes_)
         if (pipe) SDL_ReleaseGPUGraphicsPipeline(d, pipe), pipe = nullptr;
     for (auto& pipe : slicePipes_)
+        if (pipe) SDL_ReleaseGPUGraphicsPipeline(d, pipe), pipe = nullptr;
+    for (auto& pipe : shadowPipes_)
         if (pipe) SDL_ReleaseGPUGraphicsPipeline(d, pipe), pipe = nullptr;
     gpu_ = nullptr;
     ready_ = false;
@@ -712,8 +863,10 @@ std::vector<uint8_t> woodsCoverFine(const Terrain& T, const std::vector<float>& 
     for (int v = 0; v < Rc; ++v)
         for (int u = 0; u < Rc; ++u) {
             double cs = 0;
-            T.shape(ox + (St * u + 0.5) * tex, oy + (St * v + 0.5) * tex, &cs);
-            wood[(size_t)v * Rc + u] = (float)cs;
+            const double wx = ox + (St * u + 0.5) * tex, wy = oy + (St * v + 0.5) * tex;
+            T.shape(wx, wy, &cs);
+            cs = woodsField(wx, wy, cs, T.seed);
+            wood[(size_t)v * Rc + u] = cs > 0 ? (float)(cs * woodsClearing(wx, wy, T.seed)) : 0.0f;
         }
     std::vector<float> c((size_t)R * R);
     for (int v = 0; v < R; ++v)
@@ -793,10 +946,27 @@ std::vector<uint8_t> woodsCoverFine(const Terrain& T, const std::vector<float>& 
     return out;
 }
 
+double woodsClearing(double x, double y, uint64_t seed) {
+    // (measured: 2-octave fbm is below -0.30 a tenth of the time, -0.16 a quarter; one octave below -0.51 a twentieth)
+    const double big = fbm(x / 260.0, y / 260.0, hashCombine(seed, 0xc1ea7), 2);
+    if (big < -0.30) return 0.0;
+    const double glade = gradientNoise(x / 70.0, y / 70.0, hashCombine(seed, 0x91ade));
+    return smooth(-0.30, -0.18, big) * smooth(-0.58, -0.46, glade);
+}
+
+double woodsField(double x, double y, double cs, uint64_t seed) {
+    if (cs >= 0.99) return cs;
+    // (measured: one octave is above 0.60 2 % of the time, 0.66 1.2 %)
+    const double g = gradientNoise(x / 90.0, y / 90.0, hashCombine(seed, 0x6407e));
+    return g > 0.60 ? std::max(cs, smooth(0.60, 0.68, g)) : cs;
+}
+
 std::vector<float> woodsCover(const std::vector<float>& h, const std::vector<float>& cleared, const std::vector<float>& water, int res,
-                              double x0, double y0, double spc, const std::vector<std::shared_ptr<const Stamp>>& stamps, double clear) {
+                              double x0, double y0, double spc, const std::vector<std::shared_ptr<const Stamp>>& stamps, double clear,
+                              uint64_t seed, std::vector<float>* openOut) {
     const size_t n = (size_t)res * res;
     std::vector<float> cover(n);
+    if (openOut) openOut->assign(n, 0.0f);
     auto H = [&](int i, int j) { return h[(size_t)std::clamp(j, 0, res - 1) * res + std::clamp(i, 0, res - 1)]; };
     for (int j = 0; j < res; ++j)
         for (int i = 0; i < res; ++i) {
@@ -804,11 +974,21 @@ std::vector<float> woodsCover(const std::vector<float>& h, const std::vector<flo
             const double gx = (H(i + 1, j) - H(i - 1, j)) / (2 * spc), gy = (H(i, j + 1) - H(i, j - 1)) / (2 * spc);
             const double steep = 1.0 - 1.0 / std::sqrt(1.0 + gx * gx + gy * gy);
             const double flat = 1.0 - smooth(0.30, 0.50, steep);
-            cover[q] = (float)(std::max(0.0f, cleared[q]) * (1.0 - smooth(1300.0, 1900.0, h[q])) * flat * smooth(0.5, 2.5, (double)(h[q] - water[q])));
+            const double ground = (1.0 - smooth(1300.0, 1900.0, h[q])) * flat * smooth(0.5, 2.5, (double)(h[q] - water[q]));
+            const float w = std::max(0.0f, cleared[q]);
+            cover[q] = w > 0 ? (float)(w * ground * woodsClearing(x0 + i * spc, y0 + j * spc, seed)) : 0.0f;
+            if (openOut) (*openOut)[q] = (float)ground;
         }
     // Off the bridges (8 m round their decks) and the roads (half a sample more, so a coarse grid still opens up along them).
     for (const auto& sp : stamps) {
-        if (sp->pad()) continue;
+        if (sp->pad()) {
+            if (!openOut) continue;
+            const Box b = sp->core.expanded(clear + 0.5 * spc);
+            for (int j = 0; j < res; ++j)
+                for (int i = 0; i < res; ++i)
+                    if (b.contains({x0 + i * spc, y0 + j * spc})) (*openOut)[(size_t)j * res + i] = 0.0f;
+            continue;
+        }
         const std::vector<StampPt>& g = sp->ground();
         for (size_t i = 0; i + 1 < g.size(); ++i) {
             const bool bridge = g[i].kind == kBridge || g[i + 1].kind == kBridge;
@@ -821,7 +1001,10 @@ std::vector<float> woodsCover(const std::vector<float>& h, const std::vector<flo
                 for (int ii = i0; ii <= i1; ++ii) {
                     const V2 p{x0 + ii * spc, y0 + j * spc}, e = b - a;
                     const double t = std::clamp(dot(p - a, e) / std::max(1e-9, dot(e, e)), 0.0, 1.0);
-                    if (dist2(p, a + e * t) < r * r) cover[(size_t)j * res + ii] = 0.0f;
+                    if (dist2(p, a + e * t) < r * r) {
+                        cover[(size_t)j * res + ii] = 0.0f;
+                        if (openOut) (*openOut)[(size_t)j * res + ii] = 0.0f;
+                    }
                 }
         }
     }
@@ -830,7 +1013,7 @@ std::vector<float> woodsCover(const std::vector<float>& h, const std::vector<flo
 
 uint64_t Trees::placementSig() const {
     uint64_t s = 0x7ee5;
-    for (float f : {p.spacing, p.density, p.minCover, p.clearance, p.size, p.sizeVar, p.standScale}) {
+    for (float f : {p.spacing, p.density, p.minCover, p.clearance, p.size, p.sizeVar, p.standScale, p.clumping, p.edgeWidth, p.fringe, p.singles}) {
         uint32_t b;
         std::memcpy(&b, &f, 4);
         s = hashCombine(s, b);
@@ -838,10 +1021,46 @@ uint64_t Trees::placementSig() const {
     return hashCombine(s, vars_.size());
 }
 
-std::vector<TreeInst> Trees::place(int64_t cx, int64_t cy, const std::vector<float>& h, const std::vector<float>& cover, int res,
-                                   double x0, double y0, double spc, uint64_t seed) const {
+bool openGround(const Terrain& T, const std::vector<std::shared_ptr<const Stamp>>& stamps,
+                const std::vector<std::shared_ptr<const Site>>& sites, double x, double y, float& z) {
+    // Clear of the roads (8 m past the half width; bridges 10) and the pads first: no terrain sampled for those.
+    const V2 p{x, y};
+    for (const auto& sp : stamps) {
+        if (!sp->box.expanded(10).contains(p)) continue;
+        if (sp->pad()) {
+            if (sp->core.expanded(8).contains(p)) return false;
+            continue;
+        }
+        const std::vector<StampPt>& g = sp->ground();
+        for (size_t i = 0; i + 1 < g.size(); ++i) {
+            const bool bridge = g[i].kind == kBridge || g[i + 1].kind == kBridge;
+            if (!bridge && (g[i].kind == kTunnel || g[i + 1].kind == kTunnel)) continue;
+            const V2 a{g[i].x, g[i].y}, e = V2{g[i + 1].x, g[i + 1].y} - a;
+            const double r = std::max(g[i].hw, g[i + 1].hw) + (bridge ? 10.0 : 8.0);
+            const double t = std::clamp(dot(p - a, e) / std::max(1e-9, dot(e, e)), 0.0, 1.0);
+            if (dist2(p, a + e * t) < r * r) return false;
+        }
+    }
+    for (const auto& site : sites) {
+        float dz, woods;
+        if (site->sample(x, y, dz, woods) && (std::fabs(dz) > 0.05f || woods < 0.5f)) return false;
+    }
+    double cs;
+    const double h = T.sample(x, y, &cs);
+    if (h > 1500.0 || h - T.water(x, y) < 1.5) return false;
+    constexpr double e = 4.0;
+    const double gx = (T.sample(x + e, y, &cs) - h) / e, gy = (T.sample(x, y + e, &cs) - h) / e;
+    if (1.0 - 1.0 / std::sqrt(1.0 + gx * gx + gy * gy) > 0.34) return false;  // (steep: as woodsCover's slope, mostly gone)
+    z = (float)h;
+    return true;
+}
+
+std::vector<TreeInst> Trees::place(int64_t cx, int64_t cy, const std::vector<float>& h, const std::vector<float>& cover,
+                                   const std::vector<float>& forest, const std::vector<float>& open, int res, double x0, double y0,
+                                   double spc, uint64_t seed, const std::function<bool(double, double, float&)>& pointAt) const {
     std::vector<TreeInst> out;
     if (vars_.empty()) return out;
+    const bool grid = res > 1;
     const double sp = std::max(6.0f, p.spacing);
     const double ox = cx * kTreeCell, oy = cy * kTreeCell;
     auto bil = [&](const std::vector<float>& g, double x, double y) {
@@ -850,6 +1069,20 @@ std::vector<TreeInst> Trees::place(int64_t cx, int64_t cy, const std::vector<flo
         const double fx = tx - i, fy = ty - j;
         auto G = [&](int a, int b) { return (double)g[(size_t)b * res + a]; };
         return (G(i, j) * (1 - fx) + G(i + 1, j) * fx) * (1 - fy) + (G(i, j + 1) * (1 - fx) + G(i + 1, j + 1) * fx) * fy;
+    };
+    // The least of g at (x, y) and r round it (the crown's room).
+    auto least = [&](const std::vector<float>& g, double x, double y, double r) {
+        double c = bil(g, x, y);
+        for (int k = 0; k < 4 && c > 0; ++k) c = std::min(c, bil(g, x + (k == 0 ? r : k == 1 ? -r : 0), y + (k == 2 ? r : k == 3 ? -r : 0)));
+        return c;
+    };
+    const double mc = p.minCover, edge = std::max(0.05f, p.edgeWidth);
+    const uint64_t sStand = hashCombine(seed, 0x57a4d), sClump = hashCombine(seed, 0xc1a3b), sRag = hashCombine(seed, 0x4a66),
+                   sSite = hashCombine(seed, 0x517e);
+    auto typeAt = [&](double x, double y, const std::vector<int>& among) {
+        if (among.size() <= 1) return among.empty() ? 0 : among[0];
+        const double n = 0.5 + 0.5 * gradientNoise(x / std::max(10.0f, p.standScale), y / std::max(10.0f, p.standScale), sStand);
+        return among[std::clamp((int)(n * among.size()), 0, (int)among.size() - 1)];
     };
     // Candidates: a world grid sp apart, each jittered within its square.
     const int64_t g0x = (int64_t)std::ceil(ox / sp), g1x = (int64_t)std::ceil((ox + kTreeCell) / sp);
@@ -861,25 +1094,44 @@ std::vector<TreeInst> Trees::place(int64_t cx, int64_t cy, const std::vector<flo
             auto next = [&] { r = mix64(r + 0x9e3779b97f4a7c15ull); return (double)(r >> 11) * (1.0 / 9007199254740992.0); };
             const double x = (gx + 0.1 + 0.8 * next()) * sp, y = (gy + 0.1 + 0.8 * next()) * sp;
             if (x < ox || y < oy || x >= ox + kTreeCell || y >= oy + kTreeCell) continue;
-            double c = bil(cover, x, y);
-            const double cl = p.clearance;
-            for (int k = 0; k < 4 && c > 0; ++k) c = std::min(c, bil(cover, x + (k == 0 ? cl : k == 1 ? -cl : 0), y + (k == 2 ? cl : k == 3 ? -cl : 0)));
-            if (c < p.minCover) continue;
-            const double keep = p.density * smooth(p.minCover, std::min(1.0, p.minCover + 0.4), c);
-            if (next() >= keep) continue;
-            // Species in stands; a variant of it at random.
-            int type = 0;
-            if (types_ > 1) {
-                const double n = 0.5 + 0.5 * gradientNoise(x / std::max(10.0f, p.standScale), y / std::max(10.0f, p.standScale), hashCombine(seed, 0x57a4d));
-                type = std::clamp((int)(n * types_), 0, types_ - 1);
+            const double roll = next();
+            float z = 0;
+            double grow = 1.0;  // (edge trees younger)
+            bool woods = false;
+            // In the woods: thinning out over a ragged band at the edge, in clumps.
+            const double c = grid ? least(cover, x, y, p.clearance) : 0.0;
+            const double ce = c + (c > 0.02 ? 0.16 * edge * gradientNoise(x / 22.0, y / 22.0, sRag) : 0.0);
+            if (c > 0.02 && ce > mc - 0.3 * edge) {
+                double keep = p.density * smooth(mc - 0.3 * edge, mc + edge, ce);
+                if (p.clumping > 0) keep *= std::clamp(1.0 + 2.0 * p.clumping * gradientNoise(x / 35.0, y / 35.0, sClump), 0.1, 1.3);
+                if (roll >= keep) continue;
+                woods = true;
+                grow = 0.72 + 0.28 * smooth(mc, mc + edge, ce);
+                z = (float)bil(h, x, y);
+            } else {
+                // Out in the open: lone trees, and a scatter past the woods' edge. Chance first; the ground only for the few kept.
+                double chance = p.singles;
+                if (grid && p.fringe > 0) {
+                    const double f = bil(forest, x, y);
+                    chance += p.fringe * smooth(0.02, mc, f) * (1.0 - smooth(mc, mc + 0.15, f));
+                }
+                if (roll >= chance) continue;
+                if (grid) {
+                    if (least(open, x, y, 6.0) < 0.6) continue;
+                    z = (float)bil(h, x, y);
+                } else if (!pointAt || !pointAt(x, y, z)) {
+                    continue;
+                }
             }
+            const int type = typeAt(x, y, woods || openTypes_.empty() ? allTypes_ : openTypes_);
             const int tv = typeVariants_[type];
             const int var = (tv >> 8) + std::min((tv & 255) - 1, (int)(next() * (tv & 255)));
-            const double size = p.size * (1 + p.sizeVar * (2 * next() - 1));
+            // Height: mostly the ground's quality (noise, ~400 m), some per tree; smaller toward the tree line.
+            const double quality = std::clamp(2.4 * fbm(x / 400.0, y / 400.0, sSite, 2), -1.0, 1.0);
+            const double size = p.size * (1 + p.sizeVar * (0.7 * quality + 0.3 * (2 * next() - 1))) * grow * (1.0 - 0.3 * smooth(1000.0, 1600.0, z));
             const uint32_t yaw = (uint32_t)(next() * 256) & 255u;
             const uint32_t sz = (uint32_t)std::clamp(std::lround(size / 2.0 * 255.0), 1l, 255l);
             const uint32_t tint = (uint32_t)(next() * 256) & 255u;
-            const float z = (float)bil(h, x, y);
             out.push_back({(float)(x - ox), (float)(y - oy), z, (uint32_t)var | yaw << 8 | sz << 16 | tint << 24});
             if ((int)out.size() >= kTreesPerCell) return out;
         }
@@ -924,7 +1176,8 @@ void Trees::plan(const std::vector<Cell>& cells, V2 cam, double camZ, const doub
     gpu_->uploadBuffer(args_, args, sizeof(args));
     for (int q = 0; q < 5; ++q)
         for (int i = 0; i < 4; ++i) cu_.planes[q][i] = (float)planes[q][i];
-    cu_.cam[0] = std::min(p.opaqueFrom, p.meshDist), cu_.cam[1] = (float)solidBase();
+    cu_.cam[0] = std::min(p.opaqueFrom, p.meshDist), cu_.cam[1] = (float)solidBase(), cu_.cam[2] = (float)gCurveK;
+    std::memcpy(cu_.sweep, sweep_, sizeof(cu_.sweep));
     cu_.lod[0] = p.meshDist, cu_.lod[1] = std::max(p.meshDist, p.slice8Dist), cu_.lod[2] = std::max(p.slice8Dist, p.maxDist), cu_.lod[3] = p.lodJitter;
     cu_.cap[0] = kMeshCap, cu_.cap[1] = kSlice8Cap, cu_.cap[2] = kSlice4Cap, cu_.cap[3] = (uint32_t)vars_.size();
     for (size_t v = 0; v < vars_.size(); ++v) cu_.bounds[v][0] = vars_[v].height, cu_.bounds[v][1] = vars_[v].radius;
@@ -982,10 +1235,11 @@ void Trees::draw(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float
     for (int k = 0; k < 3; ++k) fu.sun[k] = sun[k], fu.fog[k] = fog[k], fu.leaf[k] = p.leafColor[k];
     fu.params[0] = fogDensity, fu.params[1] = wire ? 1.0f : 0.0f, fu.params[2] = p.translucency, fu.params[3] = p.ambient;
     fu.leaf[3] = p.variation;
-    fu.slice[0] = p.sliceBrightness, fu.slice[1] = p.edgeFade;
+    fu.slice[0] = p.sliceBrightness, fu.slice[1] = p.edgeFade, fu.slice[2] = p.leafRound, fu.slice[3] = p.normalStrength;
     for (size_t v = 0; v < vars_.size(); ++v)
-        for (int k = 0; k < 3; ++k) fu.bark[v][k] = vars_[v].bark[k] * p.barkColor[k];
-    struct VertU { float viewProj[16], draw[4], wind[4], var[kMaxTreeVariants][4], frame[kMaxTreeVariants][4]; } gu{};
+        for (int k = 0; k < 3; ++k) fu.bark[v][k] = vars_[v].barkTint[k] * p.barkColor[k];
+    struct VertU { float viewProj[16], draw[4], wind[4], var[kMaxTreeVariants][4], frame[kMaxTreeVariants][4], curve[4]; } gu{};
+    gu.curve[0] = (float)gCurveK;
     std::memcpy(gu.viewProj, viewProj, sizeof(gu.viewProj));
     std::memcpy(gu.wind, wind_, sizeof(gu.wind));
     for (size_t v = 0; v < vars_.size(); ++v) {
@@ -993,7 +1247,7 @@ void Trees::draw(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float
         gu.var[v][3] = vars_[v].height;
         std::memcpy(gu.frame[v], vars_[v].frame, sizeof(gu.frame[v]));
     }
-    SDL_GPUTextureSamplerBinding leafTex{leafTex_, sampler_}, sliceTex[2] = {{sliceAlb_, sampler_}, {sliceNrm_, sampler_}};
+    SDL_GPUTextureSamplerBinding leafTex[4] = {{leafTex_, sampler_}, {barkAlb_, sampler_}, {barkNrm_, sampler_}, {leafNrm_, sampler_}}, sliceTex[2] = {{sliceAlb_, sampler_}, {sliceNrm_, sampler_}};
 
     // The models, a draw per variant.
     if (SDL_GPUGraphicsPipeline* pipe = meshPipe(wire)) {
@@ -1003,7 +1257,8 @@ void Trees::draw(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float
         SDL_GPUBufferBinding ibb{ib_, 0};
         SDL_BindGPUIndexBuffer(pass, &ibb, SDL_GPU_INDEXELEMENTSIZE_32BIT);
         SDL_BindGPUVertexStorageBuffers(pass, 0, &insts_, 1);
-        SDL_BindGPUFragmentSamplers(pass, 0, &leafTex, 1);
+        SDL_BindGPUFragmentSamplers(pass, 0, leafTex, 4);
+        if (shadowMap_[0].texture) SDL_BindGPUFragmentSamplers(pass, 4, shadowMap_, 2);
         SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof(fu));
         for (size_t v = 0; v < vars_.size(); ++v) {
             gu.draw[0] = (float)(v * kMeshCap), gu.draw[1] = p.leafRound, gu.draw[2] = (float)time_, gu.draw[3] = p.sway;
@@ -1019,7 +1274,8 @@ void Trees::draw(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float
         SDL_GPUBufferBinding ibb{ib_, 0};
         SDL_BindGPUIndexBuffer(pass, &ibb, SDL_GPU_INDEXELEMENTSIZE_32BIT);
         SDL_BindGPUVertexStorageBuffers(pass, 0, &insts_, 1);
-        SDL_BindGPUFragmentSamplers(pass, 0, &leafTex, 1);
+        SDL_BindGPUFragmentSamplers(pass, 0, leafTex, 4);
+        if (shadowMap_[0].texture) SDL_BindGPUFragmentSamplers(pass, 4, shadowMap_, 2);
         SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof(fu));
         for (size_t v = 0; v < vars_.size(); ++v) {
             gu.draw[0] = (float)(solidBase() + v * kMeshCap), gu.draw[1] = p.leafRound, gu.draw[2] = (float)time_, gu.draw[3] = p.sway;
@@ -1032,6 +1288,7 @@ void Trees::draw(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float
         SDL_BindGPUGraphicsPipeline(pass, pipe);
         SDL_BindGPUVertexStorageBuffers(pass, 0, &insts_, 1);
         SDL_BindGPUFragmentSamplers(pass, 0, sliceTex, 2);
+        if (shadowMap_[0].texture) SDL_BindGPUFragmentSamplers(pass, 2, shadowMap_, 2);
         SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof(fu));
         for (int l = 0; l < 3; ++l) {  // (four planes, two planes, billboards)
             gu.draw[0] = (float)(kMaxTreeVariants * kMeshCap + (l >= 1 ? kSlice8Cap : 0) + (l >= 2 ? kSlice4Cap : 0));
@@ -1064,6 +1321,10 @@ void Trees::ui() {
     ImGui::SliderFloat("size", &p.size, 0.2f, 2.0f, "%.2f");
     ImGui::SliderFloat("size variation", &p.sizeVar, 0.0f, 0.6f, "%.2f");
     ImGui::SliderFloat("stand size (m)", &p.standScale, 20.0f, 2000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("clumping", &p.clumping, 0.0f, 1.0f, "%.2f");
+    ImGui::SliderFloat("edge width", &p.edgeWidth, 0.05f, 1.0f, "%.2f");
+    ImGui::SliderFloat("fringe", &p.fringe, 0.0f, 0.5f, "%.2f");
+    ImGui::SliderFloat("lone trees", &p.singles, 0.0f, 0.05f, "%.3f");
     ImGui::SeparatorText("detail");
     ImGui::SliderFloat("model out to (m)", &p.meshDist, 0.0f, 500.0f, "%.0f");
     ImGui::SliderFloat("solid leaves from (m)", &p.opaqueFrom, 0.0f, 500.0f, "%.0f");
@@ -1085,6 +1346,7 @@ void Trees::ui() {
     ImGui::SliderFloat("slice brightness", &p.sliceBrightness, 0.3f, 2.0f, "%.2f");
     ImGui::SliderFloat("brightness variation", &p.variation, 0.0f, 0.5f, "%.2f");
     ImGui::SliderFloat("leaf roundness", &p.leafRound, 0.0f, 1.0f, "%.2f");
+    ImGui::SliderFloat("normal strength", &p.normalStrength, 0.0f, 4.0f, "%.2f");
     ImGui::SliderFloat("translucency", &p.translucency, 0.0f, 1.5f, "%.2f");
     ImGui::SliderFloat("ambient", &p.ambient, 0.0f, 1.0f, "%.2f");
     ImGui::SliderFloat("slice edge fade", &p.edgeFade, 0.0f, 0.9f, "%.2f");
@@ -1105,11 +1367,12 @@ struct TreeField { const char* name; float* f; bool* b; };
 std::vector<TreeField> treeFields(TreeParams& p) {
     return {{"on", nullptr, &p.on}, {"spacing", &p.spacing, nullptr}, {"density", &p.density, nullptr}, {"minCover", &p.minCover, nullptr},
             {"clearance", &p.clearance, nullptr}, {"size", &p.size, nullptr}, {"sizeVar", &p.sizeVar, nullptr},
-            {"standScale", &p.standScale, nullptr}, {"meshDist", &p.meshDist, nullptr}, {"opaqueFrom", &p.opaqueFrom, nullptr}, {"slice8Dist", &p.slice8Dist, nullptr},
+            {"standScale", &p.standScale, nullptr}, {"clumping", &p.clumping, nullptr}, {"edgeWidth", &p.edgeWidth, nullptr},
+            {"fringe", &p.fringe, nullptr}, {"singles", &p.singles, nullptr}, {"meshDist", &p.meshDist, nullptr}, {"opaqueFrom", &p.opaqueFrom, nullptr}, {"slice8Dist", &p.slice8Dist, nullptr},
             {"maxDist", &p.maxDist, nullptr}, {"slice4Dist", &p.slice4Dist, nullptr}, {"lodJitter", &p.lodJitter, nullptr}, {"leafR", &p.leafColor[0], nullptr},
             {"leafG", &p.leafColor[1], nullptr}, {"leafB", &p.leafColor[2], nullptr}, {"barkR", &p.barkColor[0], nullptr},
             {"barkG", &p.barkColor[1], nullptr}, {"barkB", &p.barkColor[2], nullptr}, {"sliceBrightness", &p.sliceBrightness, nullptr},
-            {"variation", &p.variation, nullptr}, {"leafRound", &p.leafRound, nullptr}, {"translucency", &p.translucency, nullptr},
+            {"variation", &p.variation, nullptr}, {"leafRound", &p.leafRound, nullptr}, {"normalStrength", &p.normalStrength, nullptr}, {"translucency", &p.translucency, nullptr},
             {"ambient", &p.ambient, nullptr}, {"edgeFade", &p.edgeFade, nullptr}, {"sway", &p.sway, nullptr},
             {"thinFrom", &p.thinFrom, nullptr}, {"farKeep", &p.farKeep, nullptr}, {"canopy", nullptr, &p.canopy},
             {"canopyHeight", &p.canopyHeight, nullptr}, {"canopyBrightness", &p.canopyBrightness, nullptr},

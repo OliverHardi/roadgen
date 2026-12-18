@@ -7,7 +7,7 @@ layout(location = 0) in vec2 aGrid;  // grid point (0..cells)
 layout(set = 0, binding = 0) uniform sampler2DArray uHeights;  // (height, forest, detail mask, water surface)
 layout(set = 1, binding = 0) uniform Frame {
     mat4 uViewProj;
-    vec4 uCam;  // 0, 0, camera z, sea level
+    vec4 uCam;  // curvature (1 / 2R, scaled), 0, camera z, sea level
     vec4 uDetail;
 };
 layout(set = 1, binding = 1) uniform Node {
@@ -18,6 +18,7 @@ layout(set = 1, binding = 1) uniform Node {
 layout(location = 0) out vec3 vRel;
 layout(location = 1) out vec2 vT;             // position in the tile's height samples (for the ground under each pixel)
 layout(location = 2) flat out float vLayer;   // the tile
+layout(location = 3) flat out float vSpacing; // m between height samples (the water's slope: rivers run down it)
 
 const float N = 16.0;   // water mesh cells per node side
 const float TN = 32.0;  // height samples (cells) per node side
@@ -44,6 +45,8 @@ float Wmax(vec2 t, int step) {
     return w;
 }
 
+// The Earth's curvature: the ground falls away from the camera by d^2 / 2R (126 m at 40 km), times the Sky's curvature setting.
+#define kCurve (uCam.x)
 void main() {
     vec2 g = aGrid + uMorph.zw;             // mesh point
     float sp = uNode.z / N;
@@ -60,7 +63,8 @@ void main() {
     float w = mix(Wmax(t, st / 2 > 0 ? st / 2 : 1), Wmax(gc * (TN / N), st), m);
     vT = (g - odd * m) * (TN / N);
     vLayer = uNode.w;
+    vSpacing = uNode.z / TN;
     vec2 rel = uNode.xy + (g - odd * m) * sp;
-    vRel = vec3(rel, w - uCam.z);
+    vRel = vec3(rel, w - uCam.z - dot(rel, rel) * kCurve);
     gl_Position = uViewProj * vec4(vRel, 1.0);
 }

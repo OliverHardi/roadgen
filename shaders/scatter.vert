@@ -16,13 +16,15 @@ layout(set = 1, binding = 0) uniform G {
     vec4 uDraw;    // first instance, normals toward the sky, mesh height (m), -
     vec4 uPetal[4];  // petal colour palette (rgb)
     vec4 uCentre;    // centre colour (rgb)
-    vec4 uPetalVar;  // petal brightness variation, -, -, -
+    vec4 uPetalVar;  // petal brightness variation, the curvature (1 / 2R, scaled), -, -
 };
 layout(location = 0) out vec3 vRel;
 layout(location = 1) out vec3 vNormal;
 layout(location = 2) out vec3 vColor;
 layout(location = 3) out float vT;
 
+// The Earth's curvature: the ground falls away from the camera by d^2 / 2R (126 m at 40 km), times the Sky's curvature setting.
+#define kCurve (uPetalVar.y)
 void main() {
     Inst b = insts[uint(uDraw.x) + uint(gl_InstanceIndex)];
     vec2 cs = b.q.xy;  // (cos, sin) * footprint scale
@@ -38,6 +40,7 @@ void main() {
     else if (aPart < 1.5) vColor = uPetal[int(b.c.w)].rgb * (1.0 + uPetalVar.x * (2.0 * fract(b.c.w) - 1.0));
     else vColor = uCentre.rgb;
     vT = aT;
+    pos.z -= dot(pos.xy, pos.xy) * kCurve;
     vRel = pos;
     gl_Position = uViewProj * vec4(pos, 1.0);
 }

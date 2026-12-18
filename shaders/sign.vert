@@ -8,10 +8,17 @@ layout(set = 1, binding = 1) uniform Obj { vec4 uOffset; };  // mesh origin - ca
 layout(location = 0) out vec3 vRel;
 layout(location = 1) out vec2 vUV;
 layout(location = 2) out vec3 vNrm;
+// The Earth's curvature: the ground falls away from the camera by d^2 / 2R (126 m at 40 km), times the Sky's curvature setting.
+#define kCurve (uCam.x)
 void main() {
     vRel = aPos + uOffset.xyz;
     vUV = aUV;
     vNrm = aNrm.xyz;
     // (Pulled toward the camera as road.vert does its meshes, posts among them: the panel stays in front of its post.)
+    vRel.z -= dot(vRel.xy, vRel.xy) * kCurve;
+#ifdef SHADOW
+    gl_Position = uViewProj * vec4(vRel, 1.0);  // (into the shadow maps: where it is, or it would shadow itself)
+#else
     gl_Position = uViewProj * vec4(vRel * 0.996, 1.0);
+#endif
 }

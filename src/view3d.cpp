@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <thread>
+#include <functional>
 #include <chrono>
 #include <optional>
 #include <cmath>
@@ -63,12 +65,11 @@ struct FragU {
 };
 struct ObjU { float offset[4]; };
 
-const float kSun[3] = {0.45f, 0.35f, 0.82f};
-const float kSky[3] = {0.66f, 0.77f, 0.88f};
 
 SDL_GPUGraphicsPipeline* pipeline(Gpu& gpu, const char* vs, const char* fs, uint32_t stride,
                                   std::initializer_list<SDL_GPUVertexAttribute> attrs, SDL_GPUTextureFormat colorFormat,
-                                  SDL_GPUSampleCount samples, bool wire = false, bool blend = false, bool alphaToCoverage = false) {
+                                  SDL_GPUSampleCount samples, bool wire = false, bool blend = false, bool alphaToCoverage = false,
+                                  bool offscreen = false) {  // (offscreen: one target, no depth)
     SDL_GPUShader* v = gpu.shader(vs);
     SDL_GPUShader* f = gpu.shader(fs);
     if (!v || !f) return nullptr;
@@ -99,12 +100,15 @@ SDL_GPUGraphicsPipeline* pipeline(Gpu& gpu, const char* vs, const char* fs, uint
     ci.rasterizer_state.fill_mode = wire ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
     ci.multisample_state.sample_count = samples;
     ci.multisample_state.enable_alpha_to_coverage = alphaToCoverage && samples != SDL_GPU_SAMPLECOUNT_1;
-    ci.depth_stencil_state.enable_depth_test = true;
-    ci.depth_stencil_state.enable_depth_write = !blend;
+    ci.depth_stencil_state.enable_depth_test = !offscreen;
+    ci.depth_stencil_state.enable_depth_write = !blend && !offscreen;
     ci.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;  // reversed-Z
-    ci.target_info.color_target_descriptions = &ct;
-    ci.target_info.num_color_targets = 1;
-    ci.target_info.has_depth_stencil_target = true;
+    // Opaque: the first pass (colour and distance); see-through ones after it (colour only).
+    SDL_GPUColorTargetDescription cts[2] = {ct, {}};
+    cts[1].format = kSceneDistFormat;
+    ci.target_info.color_target_descriptions = cts;
+    ci.target_info.num_color_targets = blend || offscreen ? 1 : 2;
+    ci.target_info.has_depth_stencil_target = !offscreen;
     ci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     SDL_GPUGraphicsPipeline* p = SDL_CreateGPUGraphicsPipeline(gpu.device(), &ci);
     if (!p) std::fprintf(stderr, "3D pipeline %s: %s\n", vs, SDL_GetError());
@@ -114,7 +118,39 @@ SDL_GPUGraphicsPipeline* pipeline(Gpu& gpu, const char* vs, const char* fs, uint
 }
 
 // Box (camera-relative) against the frustum planes (a, b, c, d: inside when >= 0).
+// Into the shadow maps: depth only (shadows.hpp).
+SDL_GPUGraphicsPipeline* depthPipeline(Gpu& gpu, const char* vs, const char* fs, uint32_t stride,
+                                       std::initializer_list<SDL_GPUVertexAttribute> attrs) {
+    SDL_GPUShader* v = gpu.shader(vs);
+    SDL_GPUShader* f = gpu.shader(fs);
+    if (!v || !f) return nullptr;
+    SDL_GPUVertexBufferDescription vb{};
+    vb.pitch = stride;
+    vb.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    std::vector<SDL_GPUVertexAttribute> at(attrs);
+    SDL_GPUGraphicsPipelineCreateInfo ci{};
+    ci.vertex_shader = v;
+    ci.fragment_shader = f;
+    ci.vertex_input_state.vertex_buffer_descriptions = &vb;
+    ci.vertex_input_state.num_vertex_buffers = 1;
+    ci.vertex_input_state.vertex_attributes = at.data();
+    ci.vertex_input_state.num_vertex_attributes = (uint32_t)at.size();
+    Shadows::depthOnly(ci);
+    SDL_GPUGraphicsPipeline* p = SDL_CreateGPUGraphicsPipeline(gpu.device(), &ci);
+    if (!p) std::fprintf(stderr, "shadow pipeline %s: %s\n", vs, SDL_GetError());
+    SDL_ReleaseGPUShader(gpu.device(), v);
+    SDL_ReleaseGPUShader(gpu.device(), f);
+    return p;
+}
+
 bool boxVisible(const double planes[5][4], double x0, double y0, double z0, double x1, double y1, double z1) {
+    // (The Earth's curvature: the shaders lower everything by d^2 / 2R; the box's height range takes that in.)
+    {
+        const double kc = gCurveK;
+        const double nx = x0 > 0 ? x0 : x1 < 0 ? -x1 : 0.0, ny = y0 > 0 ? y0 : y1 < 0 ? -y1 : 0.0;
+        const double fx = std::max(std::abs(x0), std::abs(x1)), fy = std::max(std::abs(y0), std::abs(y1));
+        z0 -= (fx * fx + fy * fy) * kc, z1 -= (nx * nx + ny * ny) * kc;
+    }
     for (int k = 0; k < 5; ++k) {
         const double* p = planes[k];
         const double x = p[0] >= 0 ? x1 : x0, y = p[1] >= 0 ? y1 : y0, z = p[2] >= 0 ? z1 : z0;
@@ -1201,6 +1237,121 @@ void View3D::replanSites() {
     sites_ = std::move(next);
 }
 
+// The canopy's texture: the woods seen from above, tiling. Spruce crowns on
+// a jittered grid (6.4 m: 40 across the tile), some left out in clumps (the
+// gaps show the dark floor), each a pointed cone (as high as 1.6 its radius)
+// with a star of branch tips round its edge, the highest crown at each texel
+// shown; a brightness and tint per crown, lighter toward its tip (the lower
+// branches in its neighbours' shade), and needle noise. Its colour's mean is
+// 1 (so far off, where a pixel covers many crowns, it is the slices' mean, as
+// before), its normals from the crowns' slopes.
+bool View3D::makeCanopyTexture() {
+    constexpr int N = 2048, G = 160;  // (50 cm a texel: the canopy starts past ~1.5 km, where a pixel is a metre or more)
+    constexpr double P = 1024.0, px = P / N, cell = P / G;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto hsh = [](int x, int y, int k) {
+        uint32_t h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u ^ (uint32_t)k * 83492791u;
+        h ^= h >> 13, h *= 0x5bd1e995u, h ^= h >> 15;
+        return (h & 0xffffff) / 16777216.0;
+    };
+    auto vn = [&](double x, double y, int cells, int k) {  // value noise, `cells` across the tile, wrapping
+        const double q = x / P * cells, r = y / P * cells;
+        const int ix = (int)std::floor(q), iy = (int)std::floor(r);
+        double fx = q - ix, fy = r - iy;
+        fx = fx * fx * (3 - 2 * fx), fy = fy * fy * (3 - 2 * fy);
+        auto c = [&](int a, int b) { return hsh(((a % cells) + cells) % cells, ((b % cells) + cells) % cells, k); };
+        return (c(ix, iy) * (1 - fx) + c(ix + 1, iy) * fx) * (1 - fy) + (c(ix, iy + 1) * (1 - fx) + c(ix + 1, iy + 1) * fx) * fy;
+    };
+    std::vector<float> height((size_t)N * N, 0.0f), rel((size_t)N * N, 0.0f), tint((size_t)N * N * 3, 0.0f);
+    auto rows = [](int n, const std::function<void(int, int)>& f) {  // (rows split over the cores)
+        const int T = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        std::vector<std::thread> th;
+        for (int t = 0; t < T; ++t) th.emplace_back(f, n * t / T, n * (t + 1) / T);
+        for (std::thread& t : th) t.join();
+    };
+    struct Crown { double cx, cy, R, H, tips, ph; float tc[3]; };
+    std::vector<Crown> crowns;
+    for (int gy = 0; gy < G; ++gy)
+        for (int gx = 0; gx < G; ++gx) {
+            const double cx = (gx + 0.15 + 0.7 * hsh(gx, gy, 1)) * cell, cy = (gy + 0.15 + 0.7 * hsh(gx, gy, 2)) * cell;
+            const double clump = vn(cx, cy, 32, 3);  // (~32 m)
+            if (hsh(gx, gy, 4) > 0.35 + 0.75 * clump) continue;  // (thinner between the clumps)
+            Crown c;
+            c.cx = cx, c.cy = cy;
+            c.R = cell * (0.38 + 0.3 * hsh(gx, gy, 5)) * (0.85 + 0.35 * vn(cx, cy, 16, 6)), c.H = 1.6 * c.R;
+            c.tips = 7 + std::floor(4 * hsh(gx, gy, 7)), c.ph = 6.2832 * hsh(gx, gy, 8);
+            const double b = 0.75 + 0.5 * hsh(gx, gy, 9), warm = hsh(gx, gy, 10) - 0.5;
+            c.tc[0] = (float)(b * (1 + 0.12 * warm)), c.tc[1] = (float)b, c.tc[2] = (float)(b * (1 - 0.15 * warm));
+            crowns.push_back(c);
+        }
+    rows(N, [&](int ya, int yb) {  // (each band of rows stamps the crowns over it)
+        for (const Crown& c : crowns) {
+            const int r = (int)std::ceil(c.R / px) + 1, x0 = (int)std::floor(c.cx / px), y0 = (int)std::floor(c.cy / px);
+            for (int dy = -r; dy <= r; ++dy) {
+                const int Y = ((y0 + dy) % N + N) % N;
+                if (Y < ya || Y >= yb) continue;
+                for (int dx = -r; dx <= r; ++dx) {
+                    const int X = ((x0 + dx) % N + N) % N;
+                    const double ox = (x0 + dx + 0.5) * px - c.cx, oy = (y0 + dy + 0.5) * px - c.cy, d2 = ox * ox + oy * oy;
+                    if (d2 >= c.R * c.R) continue;
+                    const double d = std::sqrt(d2), cs = std::abs(std::cos(0.5 * c.tips * std::atan2(oy, ox) + c.ph));
+                    const double Rt = c.R * (0.72 + 0.28 * cs * cs * cs);
+                    if (d >= Rt) continue;
+                    const double h = c.H * (1.0 - d / Rt);
+                    const size_t k = (size_t)Y * N + X;
+                    if (h <= height[k]) continue;
+                    height[k] = (float)h, rel[k] = (float)(1.0 - d / Rt);
+                    for (int q = 0; q < 3; ++q) tint[k * 3 + q] = c.tc[q];
+                }
+            }
+        }
+    });
+    // Needles: a fine bump and brightness noise over the crowns (1 and 1.5 m).
+    rows(N, [&](int ya, int yb) {
+    for (int y = ya; y < yb; ++y)
+        for (int x = 0; x < N; ++x) {
+            const size_t k = (size_t)y * N + x;
+            if (height[k] > 0) height[k] += (float)(0.25 * (vn(x * px, y * px, 1024, 11) - 0.5) + 0.35 * (vn(x * px, y * px, 683, 12) - 0.5));
+        }
+    });
+    Image col{N, N, 4, std::vector<float>((size_t)N * N * 4)}, nrm{N, N, 4, std::vector<float>((size_t)N * N * 4)};
+    std::vector<double> rowSum(N, 0.0);
+    rows(N, [&](int ya, int yb) {
+    for (int y = ya; y < yb; ++y)
+        for (int x = 0; x < N; ++x) {
+            const size_t k = (size_t)y * N + x;
+            float m[3];
+            if (height[k] > 0) {
+                const double lit = (0.45 + 0.55 * rel[k]) * (0.85 + 0.3 * vn(x * px, y * px, 1365, 13));
+                for (int c = 0; c < 3; ++c) m[c] = (float)(tint[k * 3 + c] * lit);
+            } else
+                m[0] = 0.22f, m[1] = 0.2f, m[2] = 0.18f;  // the floor, in the crowns' shade
+            for (int c = 0; c < 3; ++c) col.px[k * 4 + c] = m[c];
+            col.px[k * 4 + 3] = 1.0f;
+            rowSum[y] += 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
+            auto hAt = [&](int a, int b) { return height[(size_t)((b + N) % N) * N + (a + N) % N]; };
+            const double gx = (hAt(x + 1, y) - hAt(x - 1, y)) / (2 * px), gy = (hAt(x, y + 1) - hAt(x, y - 1)) / (2 * px);
+            const double l = std::sqrt(gx * gx + gy * gy + 1);
+            nrm.px[k * 4 + 0] = (float)(-gx / l * 0.5 + 0.5), nrm.px[k * 4 + 1] = (float)(-gy / l * 0.5 + 0.5);
+            nrm.px[k * 4 + 2] = (float)(1 / l * 0.5 + 0.5), nrm.px[k * 4 + 3] = 1.0f;
+        }
+    });
+    double sum = 0;
+    for (double r : rowSum) sum += r;
+    const float norm = (float)(0.5 * (N * (double)N) / sum);  // (mean 1, stored halved)
+    for (size_t i = 0; i < col.px.size(); i += 4)
+        for (int c = 0; c < 3; ++c) col.px[i + c] *= norm;
+    auto make = [&](const Image& img, MapKind kind) {
+        SDL_GPUTexture* t = gpu_->texture(N, N, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, SDL_GPU_SAMPLECOUNT_1, mipLevels(N));
+        if (t) uploadMipmapped(*gpu_, t, N, N, 0, img, kind);
+        return t;
+    };
+    canopyCol_ = make(col, MapKind::Color);
+    canopyNrm_ = make(nrm, MapKind::Normal);
+    std::printf("canopy texture: %d^2, %.0f ms\n", N, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return canopyCol_ && canopyNrm_;
+}
+
 // The grass ground texture's diffuse and normal maps, mipmapped, and a
 // wrapping trilinear sampler for them. False if a file is missing (then
 // 1 x 1 stand-ins, so the terrain shader always has its textures bound).
@@ -1323,6 +1474,9 @@ bool View3D::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount
                           false, true);
     waterWirePipe_ = pipeline(gpu, "water.vert", "water.frag", 8, {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0}}, colorFormat,
                               samples, true, true);
+    // The water's reflections traced at half the resolution (into ssr_), before the water's own pass reads them.
+    waterTracePipe_ = pipeline(gpu, "water.vert", "water.frag:TRACE", 8, {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0}},
+                               SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_SAMPLECOUNT_1, false, false, false, true);
     roadPipe_ = pipeline(gpu, "road.vert", "road.frag", 16,
                          {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12}}, colorFormat,
                          samples);
@@ -1339,11 +1493,27 @@ bool View3D::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount
                          colorFormat, samples, false, false, true);
     if (signPipe_ && !loadSignAtlas()) SDL_ReleaseGPUGraphicsPipeline(gpu.device(), signPipe_), signPipe_ = nullptr;  // (without them: no sign panels)
     if (!terrainPipe_ || !roadPipe_ || !waterPipe_) return false;
+    if (shadows.init(gpu)) {
+        terrainShadowPipe_ = depthPipeline(gpu, "terrain.vert", "shadow.frag", 8, {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0}});
+        roadShadowPipe_ = depthPipeline(gpu, "road.vert:SHADOW", "shadow.frag", 16,
+                                        {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12}});
+        signShadowPipe_ = depthPipeline(gpu, "sign.vert:SHADOW", "shadow.frag", sizeof(SignVtx),
+                                        {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_USHORT2_NORM, 12},
+                                         {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_BYTE4_NORM, 16}});
+    }
     grass.init(gpu, colorFormat, samples, kLayers, grassKind());  // (without it: no grass)
     flowers.init(gpu, colorFormat, samples, kLayers, flowerKind(), &grass);
     trees.init(gpu, colorFormat, samples);  // (without them: no trees)
+    if (!sky.init(gpu, colorFormat, samples)) std::fprintf(stderr, "sky: not drawn (the clear colour instead)\n");
+    grass.setShadowMap(shadows.binding(), sky.cloudShadow());
+    flowers.setShadowMap(shadows.binding(), sky.cloudShadow());
+    if (!water.init(gpu)) std::fprintf(stderr, "water: no wave texture\n");
+    if (!rays.init(gpu, colorFormat)) std::fprintf(stderr, "light shafts: none\n");
+    if (!ssao.init(gpu, colorFormat)) std::fprintf(stderr, "ambient occlusion: none\n");
+    if (!windLines.init(gpu, colorFormat, samples)) std::fprintf(stderr, "wind lines: none\n");
     for (int s = trees.slots() - 1; s >= 0; --s) treeFreeSlots_.push_back(s);
     if (!loadGroundTextures()) groundTexture = false;
+    makeCanopyTexture();
     grass.setGroundMean(grassMean_);
     SDL_GPUSamplerCreateInfo sc{};
     sc.min_filter = sc.mag_filter = SDL_GPU_FILTER_NEAREST;
@@ -1392,6 +1562,14 @@ void View3D::shutdown() {
     reset();
     flowers.shutdown();
     trees.shutdown();
+    sky.shutdown();
+    shadows.shutdown();
+    water.shutdown();
+    rays.shutdown();
+    ssao.shutdown();
+    windLines.shutdown();
+    for (SDL_GPUGraphicsPipeline*& pp : {std::ref(terrainShadowPipe_), std::ref(roadShadowPipe_), std::ref(signShadowPipe_)})
+        if (pp) SDL_ReleaseGPUGraphicsPipeline(d, pp), pp = nullptr;
     grass.shutdown();
     for (SDL_GPUBuffer* b : {halfVB_, halfIB_, quarterVB_, quarterIB_, waterVB_, waterIB_, waterHalfVB_, waterHalfIB_})
         if (b) SDL_ReleaseGPUBuffer(d, b);
@@ -1404,7 +1582,7 @@ void View3D::shutdown() {
     cover_ = nullptr;
     if (clampLinear_) SDL_ReleaseGPUSampler(d, clampLinear_);
     clampLinear_ = nullptr;
-    for (SDL_GPUTexture* t : {grassDiff_, grassNrm_})
+    for (SDL_GPUTexture* t : {grassDiff_, grassNrm_, canopyCol_, canopyNrm_})
         if (t) SDL_ReleaseGPUTexture(d, t);
     if (repeat_) SDL_ReleaseGPUSampler(d, repeat_);
     if (repeatPlain_) SDL_ReleaseGPUSampler(d, repeatPlain_);
@@ -1416,6 +1594,8 @@ void View3D::shutdown() {
     if (roadWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, roadWirePipe_);
     if (waterPipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterPipe_);
     if (waterWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterWirePipe_);
+    if (waterTracePipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterTracePipe_), waterTracePipe_ = nullptr;
+    if (ssr_) SDL_ReleaseGPUTexture(d, ssr_), ssr_ = nullptr;
     if (powerWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, powerWirePipe_);
     if (signPipe_) SDL_ReleaseGPUGraphicsPipeline(d, signPipe_);
     if (signAtlas_) SDL_ReleaseGPUTexture(d, signAtlas_);
@@ -1503,6 +1683,16 @@ const View3D::Tile* View3D::tile(int level, int64_t x, int64_t y) {
     return nullptr;
 }
 
+bool View3D::seenOrCasts(const double planes[6][4], double x0, double y0, double z0, double x1, double y1, double z1) const {
+    if (boxVisible((const double(*)[4])planes, x0, y0, z0, x1, y1, z1)) return true;
+    if (!shadows.active()) return false;
+    const double R = shadows.reach();
+    if (boxDist2(x0, y0, z0, x1, y1, z1) > R * R) return false;
+    const double* s = shadows.sweep();
+    return boxVisible((const double(*)[4])planes, std::min(x0, x0 + s[0]), std::min(y0, y0 + s[1]), std::min(z0, z0 + s[2]),
+                      std::max(x1, x1 + s[0]), std::max(y1, y1 + s[1]), std::max(z1, z1 + s[2]));
+}
+
 bool View3D::selectNode(int level, int64_t x, int64_t y, const double planes[6][4]) {
     const double S = nodeSize(level);
     const double x0 = x * S - cam.xy.x, y0 = y * S - cam.xy.y;
@@ -1511,7 +1701,7 @@ bool View3D::selectNode(int level, int64_t x, int64_t y, const double planes[6][
     const double R = level == kTopLevel ? std::min(range(level), viewDistance) : range(level);
     if (boxDist2(x0, y0, z0, x0 + S, y0 + S, z1) > R * R) return false;
     if (!t) return true;  // still loading: leave a hole rather than guess
-    if (!boxVisible((const double(*)[4])planes, x0, y0, z0, x0 + S, y0 + S, z1)) return true;
+    if (!seenOrCasts(planes, x0, y0, z0, x0 + S, y0 + S, z1)) return true;
     const double Rc = level > 0 ? range(level - 1) : 0;
     if (level == 0 || boxDist2(x0, y0, z0, x0 + S, y0 + S, z1) > Rc * Rc) {
         nodes_.push_back({{level, x, y}, t->layer, x * S, y * S, S, level, -1, t->wet});
@@ -1554,7 +1744,26 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
         {f[0], f[1], f[2], 0},  // w = -z_view = forward distance
     };
     for (int c = 0; c < 4; ++c)
+        for (int rr = 0; rr < 4; ++rr) viewProjFlat_[c * 4 + rr] = (float)M[rr][c];
+    for (int c = 0; c < 4; ++c) M[0][c] += jitter[0] * M[3][c], M[1][c] += jitter[1] * M[3][c];  // (x, y moved by the offset times w)
+    for (int c = 0; c < 4; ++c)
         for (int rr = 0; rr < 4; ++rr) viewProj_[c * 4 + rr] = (float)M[rr][c];
+    for (int k = 0; k < 3; ++k) skyF_[k] = f[k], skyR_[k] = r[k] / fx, skyU_[k] = u[k] / fy;
+    aspect_ = aspect;
+    {
+        const uint64_t now = SDL_GetTicks();
+        const double dt = skyTicks_ ? std::min(0.25, (now - skyTicks_) / 1000.0) : 0.0;
+        skyTicks_ = now;
+        sky.update(dt, cam.z, grass.p.windDirDeg * 3.14159265358979 / 180.0);
+        const double wa = grass.p.windDirDeg * 3.14159265358979 / 180.0;
+        const float wdir[2] = {(float)std::cos(wa), (float)std::sin(wa)};
+        windLines.update(cam.xy.x, cam.xy.y, cam.z, f, wdir, grass.p.wind, dt);
+    }
+    shadows.update(f, r, u, cam.fovY, aspect, sky.sun(), cam.xy.x, cam.xy.y, cam.z);
+    {
+        const double none[3] = {0, 0, 0};
+        trees.setShadows(shadows.binding(), sky.cloudShadow(), shadows.active() ? shadows.sweep() : none, shadows.active() ? shadows.reach() : 0.0);
+    }
     double planes[6][4];
     for (int k = 0; k < 4; ++k) {
         planes[0][k] = M[3][k] + M[0][k];
@@ -1599,7 +1808,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
             for (size_t q = 0; q < t.h.size(); ++q) {
                 texels[4 * q] = t.h[q];
                 texels[4 * q + 1] = t.forest[q];
-                texels[4 * q + 2] = 0.0f;  // (free)
+                texels[4 * q + 2] = t.flow.empty() ? 0.0f : t.flow[q];  // a river's flow (packed, see the tile build)
                 texels[4 * q + 3] = t.water[q];
             }
             gpu_->uploadTexture(heights_, texels.data(), kTileRes, kTileRes, 16, (uint32_t)layer);
@@ -1725,7 +1934,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 ++meshesWanted_;
             }
         }
-        if (m.vb && boxVisible((const double(*)[4])planes, x0, y0, m.zmin - 60 - cam.z, x1, y1, m.zmax + 5 - cam.z)) {
+        if (m.vb && seenOrCasts(planes, x0, y0, m.zmin - 60 - cam.z, x1, y1, m.zmax + 5 - cam.z)) {
             drawList_.push_back(&m);
             ++roadsDrawn_;
             bridgeTris_ += m.bridgeTris, roadTris_ += m.count / 3 - m.bridgeTris;
@@ -2016,7 +2225,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 }
                 if (auto it = meshes_.find(signKey(w, ck)); it != meshes_.end() && it->second.vb && it->second.sig == ms) {
                     const Mesh& sm = it->second;
-                    if (boxVisible((const double(*)[4])planes, sm.bounds.lo.x - cam.xy.x, sm.bounds.lo.y - cam.xy.y, sm.zmin - 1 - cam.z,
+                    if (seenOrCasts(planes, sm.bounds.lo.x - cam.xy.x, sm.bounds.lo.y - cam.xy.y, sm.zmin - 1 - cam.z,
                                    sm.bounds.hi.x - cam.xy.x, sm.bounds.hi.y - cam.xy.y, sm.zmax + 1 - cam.z)) {
                         signList_.push_back(&sm);
                         roadTris_ += sm.count / 3;
@@ -2032,7 +2241,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 }
                 if (!show) continue;
                 const Box& bb = show->bounds;
-                if (!boxVisible((const double(*)[4])planes, bb.lo.x - cam.xy.x, bb.lo.y - cam.xy.y, show->zmin - 60 - cam.z, bb.hi.x - cam.xy.x,
+                if (!seenOrCasts(planes, bb.lo.x - cam.xy.x, bb.lo.y - cam.xy.y, show->zmin - 60 - cam.z, bb.hi.x - cam.xy.x,
                                 bb.hi.y - cam.xy.y, show->zmax + 5 - cam.z))
                     continue;
                 drawList_.push_back(show);
@@ -2089,7 +2298,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 auto it = meshes_.find(keyOf(lod));
                 if (it != meshes_.end() && it->second.vb && it->second.sig == s) it->second.lastSeen = frame_, show = &it->second;
             }
-            if (show && boxVisible((const double(*)[4])planes, x0, y0, show->zmin - cam.z, x1, y1, show->zmax - cam.z)) {
+            if (show && seenOrCasts(planes, x0, y0, show->zmin - cam.z, x1, y1, show->zmax - cam.z)) {
                 drawList_.push_back(show);
                 bridgeTris_ += show->count / 3;
             }
@@ -2161,13 +2370,13 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 if (ss.site && ss.box.expanded(16).overlaps(tb)) sites.push_back(ss.site);
             workers.submit([this, k, spc, ox, oy, T = T, gen = gen_, st = std::move(st), sites = std::move(sites), ew = earthworks] {
                 TileResult res{gen, k, std::vector<float>((size_t)kTileRes * kTileRes), std::vector<float>((size_t)kTileRes * kTileRes),
-                               {}, 1e30f, -1e30f, false, {}, {}, {}, {}};
+                               {}, {}, 1e30f, -1e30f, false, {}, {}, {}, {}};
                 for (int j = 0; j < kTileRes; ++j)
                     for (int i = 0; i < kTileRes; ++i) {
                         double cs;
                         const size_t q = (size_t)j * kTileRes + i;
                         res.h[q] = (float)T.sample(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, &cs);
-                        res.forest[q] = (float)cs;
+                        res.forest[q] = (float)woodsField(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, cs, T.seed);
                     }
                 const std::vector<float> nat = res.h, natForest = res.forest;
                 std::vector<float> prio(res.h.size(), 1e30f);
@@ -2225,11 +2434,18 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 // ground). Streams narrower than half a sample aren't drawn
                 // at this level (they'd be dots).
                 res.water.resize(res.h.size());
+                std::vector<V2> along(res.h.size());
                 const double pad = std::min(3.0 * spc, 60.0);
                 for (int j = 0; j < kTileRes; ++j)
                     for (int i = 0; i < kTileRes; ++i) {
                         const size_t q = (size_t)j * kTileRes + i;
-                        const float w = (float)T.water(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, pad, 0.5 * spc);
+                        bool padding;
+                        float w = (float)T.water(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, pad, 0.5 * spc, &along[q], &padding);
+                        // The padding floods nothing: where the land past a
+                        // river's edge dips under its level, the surface goes
+                        // just under the ground (there'd be pools, cut off in
+                        // triangles where the padding ends).
+                        if (padding && res.h[q] < w) w = std::max((float)T.waterLevel, res.h[q] - 0.05f);
                         res.water[q] = w;
                         if (res.h[q] < w) {
                             res.wet = true;
@@ -2245,11 +2461,58 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                         // the water's vertices stay level. The sea stays.
                         if (influence[q] > 0.3f && w > (float)T.waterLevel) res.forest[q] = -1.0f;
                     }
+                // Channel b: under water a river's flow (>= 0, below); on dry
+                // ground -(1 + its height over the water nearby), for the
+                // bank's grass edge (terrain.frag, scatter.comp: bank()).
+                // Past a river's padding the surface drops to the sea's
+                // level, so there it's measured from the river's surface
+                // nearby, falling away 0.15 m a metre out (no jump where
+                // the padding ends).
+                // A river's flow: down the slope along the channel of its
+                // level before the land caps it (the surface itself rises and
+                // falls under the bumpy land: following it the river would
+                // turn back every hundred metres), faster the steeper (as the
+                // square root, to 2.5 m/s). Packed in one float:
+                // the direction in 1024ths of a turn, plus the speed / 4
+                // as the fraction (water.frag unpacks it).
+                res.flow.assign(res.h.size(), 0.0f);
+                for (int j = 1; j < kTileRes - 1; ++j)
+                    for (int i = 1; i < kTileRes - 1; ++i) {
+                        const size_t q = (size_t)j * kTileRes + i;
+                        const V2 a = along[q];
+                        if ((a.x == 0.0 && a.y == 0.0) || res.h[q] >= res.water[q]) continue;
+                        const double x = ox + (i - kBorder) * spc, y = oy + (j - kBorder) * spc;
+                        const double down = (T.riverBase(x - a.x * 40.0, y - a.y * 40.0) - T.riverBase(x + a.x * 40.0, y + a.y * 40.0)) / 80.0;  // m/m
+                        const double speed = std::min(2.5, 12.0 * std::sqrt(std::abs(down)));
+                        if (speed < 0.02) continue;
+                        double ang = std::atan2(down > 0 ? a.y : -a.y, down > 0 ? a.x : -a.x) / (2.0 * M_PI);
+                        ang -= std::floor(ang);
+                        res.flow[q] = (float)(std::floor(ang * 1024.0) + std::min(speed / 4.0, 0.999));
+                    }
+                {
+                    bool river = false;
+                    for (const V2& a : along) river = river || a.x != 0.0 || a.y != 0.0;
+                    const int Rr = std::min(6, (int)std::ceil(14.0 / spc));
+                    for (int j = 0; j < kTileRes; ++j)
+                        for (int i = 0; i < kTileRes; ++i) {
+                            const size_t q = (size_t)j * kTileRes + i;
+                            if (res.h[q] < res.water[q]) continue;  // (under water: the flow)
+                            double top = res.water[q];
+                            if (river)
+                                for (int v = std::max(0, j - Rr); v <= std::min(kTileRes - 1, j + Rr); ++v)
+                                    for (int u = std::max(0, i - Rr); u <= std::min(kTileRes - 1, i + Rr); ++u) {
+                                        const size_t o = (size_t)v * kTileRes + u;
+                                        if (along[o].x == 0.0 && along[o].y == 0.0) continue;
+                                        top = std::max(top, res.water[o] - 0.15 * spc * std::hypot(u - i, v - j));
+                                    }
+                            res.flow[q] = -(float)(1.0 + std::clamp(res.h[q] - top, 0.0, 50.0));
+                        }
+                }
                 res.zmin = std::min(res.zmin, (float)T.waterLevel);
                 res.zmax = std::max(res.zmax, (float)T.waterLevel);
                 if (k.level == 0) res.grass = grassMask(res.h, res.water, res.forest, kTileRes, kBorder, spc, ox, oy, st);
                 {  // the woods' cover for trees (roads 6 m clear), for the canopy shell
-                    const std::vector<float> wc = woodsCover(res.h, cleared, res.water, kTileRes, ox - kBorder * spc, oy - kBorder * spc, spc, st, 6.0);
+                    const std::vector<float> wc = woodsCover(res.h, cleared, res.water, kTileRes, ox - kBorder * spc, oy - kBorder * spc, spc, st, 6.0, T.seed);
                     res.canopy.resize(wc.size());
                     for (size_t q = 0; q < wc.size(); ++q) res.canopy[q] = (uint8_t)std::lround(std::clamp(wc[q], 0.0f, 1.0f) * 255.0f);
                     // ... and fine, for its colour: only where a node may be drawn past where the canopy starts, and only with woods in it
@@ -2318,13 +2581,14 @@ void View3D::updateTrees(const double planes[6][4], const float wind[4]) {
             }
             if (r.nat) treeNat_[k] = r.nat;
             TreeCell& c = treeCells_[k];
-            if (c.slot < 0) {
-                if (treeFreeSlots_.empty()) { treeCells_.erase(k); continue; }
+            if (r.trees.empty() && c.slot >= 0) treeFreeSlots_.push_back(c.slot), c.slot = -1;  // (no trees: no slot)
+            if (!r.trees.empty() && c.slot < 0 && !treeFreeSlots_.empty()) {
                 c.slot = treeFreeSlots_.back();
                 treeFreeSlots_.pop_back();
             }
-            trees.upload(c.slot, r.trees);
-            c.count = (uint32_t)r.trees.size();
+            // (none free: the cell kept without its trees, not asked for again; the farthest are asked last)
+            if (c.slot >= 0) trees.upload(c.slot, r.trees);
+            c.count = c.slot >= 0 ? (uint32_t)r.trees.size() : 0;
             c.zmin = r.zmin, c.zmax = r.zmax;
             c.stale = dirty || r.sig != treeSig_;
         }
@@ -2400,9 +2664,13 @@ void View3D::updateTrees(const double planes[6][4], const float wind[4]) {
                 for (int j = 0; j <= 8 && most <= 0.0; ++j)
                     for (int i = 0; i <= 8; ++i) {
                         double cs = 0;
-                        T->shape(x0 + i * (res - 1) * spc / 8, y0 + j * (res - 1) * spc / 8, &cs);
-                        most = std::max(most, cs);
+                        const double px = x0 + i * (res - 1) * spc / 8, py = y0 + j * (res - 1) * spc / 8;
+                        T->shape(px, py, &cs);
+                        most = std::max(most, woodsField(px, py, cs, T->seed));  // (groves too)
                     }
+                // (a grove, if any, at every sample: one noise each, so none is cut short at the cell's edge)
+                for (int j = 0; j < res && most <= 0.0; ++j)
+                    for (int i = 0; i < res && most <= 0.0; ++i) most = woodsField(x0 + i * spc, y0 + j * spc, 0.0, T->seed);
                 if (most <= 0.0) {
                     g->empty = true;
                 } else {
@@ -2412,14 +2680,19 @@ void View3D::updateTrees(const double planes[6][4], const float wind[4]) {
                             double cs;
                             const size_t q = (size_t)j * res + i;
                             g->h[q] = (float)T->sample(x0 + i * spc, y0 + j * spc, &cs);
-                            g->forest[q] = (float)cs;
+                            g->forest[q] = (float)woodsField(x0 + i * spc, y0 + j * spc, cs, T->seed);
                             g->water[q] = (float)T->water(x0 + i * spc, y0 + j * spc);
                         }
                 }
                 nat = g;
             }
-            if (nat->empty) {
-                TreeResult r{gen, sig, x, y, {}, 0, 0, nat};
+            if (nat->empty) {  // (no woods: only trees out in the open, the ground sampled at just the spots kept)
+                const std::vector<float> none;
+                TreeResult r{gen, sig, x, y, {}, 1e30f, -1e30f, natIn ? nullptr : nat};
+                r.trees = trees.place(x, y, none, none, none, none, 0, x0, y0, spc, seed,
+                                      [&](double px, double py, float& z) { return openGround(*T, st, sites, px, py, z); });
+                for (const TreeInst& t : r.trees) r.zmin = std::min(r.zmin, t.z), r.zmax = std::max(r.zmax, t.z);
+                if (r.trees.empty()) r.zmin = r.zmax = 0;
                 std::lock_guard lk(mx_);
                 treeDone_.push_back(std::move(r));
                 return;
@@ -2442,8 +2715,12 @@ void View3D::updateTrees(const double planes[6][4], const float wind[4]) {
                         forest[q] = natForest[q] * woods;
                     }
             // Woods cover (roads 2 m clear; placement keeps its own clearance round each trunk too).
-            const std::vector<float> cover = woodsCover(h, forest, water, res, x0, y0, spc, st, 2.0);
-            TreeResult r{gen, sig, x, y, trees.place(x, y, h, cover, res, x0, y0, spc, seed), 1e30f, -1e30f, natIn ? nullptr : nat};
+            std::vector<float> open;
+            const std::vector<float> cover = woodsCover(h, forest, water, res, x0, y0, spc, st, 2.0, seed, &open);
+            for (size_t q = 0; q < n; ++q)
+                if (std::fabs(h[q] - natH[q]) > 0.05f) open[q] = 0.0f;  // (off the earthworks)
+            TreeResult r{gen, sig, x, y, trees.place(x, y, h, cover, forest, open, res, x0, y0, spc, seed, nullptr), 1e30f, -1e30f,
+                         natIn ? nullptr : nat};
             for (const TreeInst& t : r.trees) r.zmin = std::min(r.zmin, t.z), r.zmax = std::max(r.zmax, t.z);
             if (r.trees.empty()) r.zmin = r.zmax = 0;
             std::lock_guard lk(mx_);
@@ -2468,27 +2745,148 @@ void View3D::detailParams(float out[4]) const {
     out[2] = out[3] = 0.0f;
 }
 
-void View3D::prepare(SDL_GPUCommandBuffer* cmd) {
+void View3D::prepare(SDL_GPUCommandBuffer*& cmd) {
     const double t = (double)SDL_GetTicks() / 1000.0;
+    auto mark = [&](const char* n) { if (profMark) profMark(cmd, n); };
     grass.generate(cmd, heights_, nearest_, t);
     flowers.generate(cmd, heights_, nearest_, t);
+    mark("grass, flowers: compute");
     trees.generate(cmd, t);
+    mark("trees: compute");
+    renderShadows(cmd);
+    mark("shadows: 3 cascades");
+    sky.profMark = profMark;
+    sky.jitter[0] = temporal ? jitter[0] : 0.0f, sky.jitter[1] = temporal ? jitter[1] : 0.0f;
+    sky.prepare(cmd, skyF_, skyR_, skyU_, cam.xy.x, cam.xy.y, cam.z, viewPixelsH * aspect_, viewPixelsH);
 }
 
-void View3D::render(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass) {
+void View3D::renderShadows(SDL_GPUCommandBuffer* cmd) {
+    if (!shadows.active() || !terrainShadowPipe_ || wireframe) return;
+    FrameU fu{};
+    fu.cam[0] = (float)gCurveK;
+    fu.cam[2] = (float)cam.z;
+    fu.cam[3] = T_ ? (float)T_->waterLevel : 0.0f;
+    detailParams(fu.detail);
+    trees.canopyShape(fu.canopy);
+    const SDL_GPUTextureSamplerBinding terrainTex[2] = {{heights_, nearest_}, {canopy_, nearest_}};
+    auto meshBox = [&](const Mesh& m, int k) {
+        return shadows.overlaps(k, m.bounds.lo.x - cam.xy.x, m.bounds.lo.y - cam.xy.y, m.zmin - 60 - cam.z, m.bounds.hi.x - cam.xy.x,
+                                m.bounds.hi.y - cam.xy.y, m.zmax + 5 - cam.z);
+    };
+    for (int k = 0; k < Shadows::kCascades; ++k) {
+        if (!shadows.due(k)) continue;  // (its map from before, kept)
+        SDL_GPURenderPass* pass = shadows.begin(cmd, k);
+        if (!pass) continue;
+        std::memcpy(fu.viewProj, shadows.viewProj(k), sizeof(fu.viewProj));
+        SDL_PushGPUVertexUniformData(cmd, 0, &fu, sizeof(fu));
+        // The ground (the nodes the view selected, those in this cascade).
+        SDL_BindGPUGraphicsPipeline(pass, terrainShadowPipe_);
+        SDL_BindGPUVertexSamplers(pass, 0, terrainTex, 2);
+        const SDL_GPUBuffer* bound = nullptr;
+        for (const NodeDraw& nd : nodes_) {
+            const Tile* t = tile(nd.key.level, nd.key.x, nd.key.y);
+            const double z0 = (t ? t->zmin : -100.0) - cam.z, z1 = (t ? t->zmax : 3000.0) - cam.z;
+            if (!shadows.overlaps(k, nd.ox - cam.xy.x, nd.oy - cam.xy.y, z0 - 200, nd.ox + nd.size - cam.xy.x, nd.oy + nd.size - cam.xy.y, z1))
+                continue;
+            const bool whole = nd.quadrant < 0;
+            SDL_GPUBuffer *VB = whole ? halfVB_ : quarterVB_, *IB = whole ? halfIB_ : quarterIB_;
+            if (bound != VB) {
+                SDL_GPUBufferBinding vb{VB, 0};
+                SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+                SDL_GPUBufferBinding ib{IB, 0};
+                SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                bound = VB;
+            }
+            const double R = range(nd.level);
+            NodeU nu{};
+            nu.node[0] = (float)(nd.ox - cam.xy.x), nu.node[1] = (float)(nd.oy - cam.xy.y), nu.node[2] = (float)nd.size, nu.node[3] = (float)nd.layer;
+            nu.morph[0] = (float)(R * kMorphStart), nu.morph[1] = (float)R;
+            nu.morph[2] = whole ? 0.0f : (float)((nd.quadrant & 1) * kGrid / 2);
+            nu.morph[3] = whole ? 0.0f : (float)((nd.quadrant >> 1) * kGrid / 2);
+            nu.grid[0] = (float)kGrid;
+            SDL_PushGPUVertexUniformData(cmd, 1, &nu, sizeof(nu));
+            SDL_DrawGPUIndexedPrimitives(pass, whole ? halfIndices_ : quarterIndices_, 1, 0, 0, 0);
+        }
+        // Roads, bridges, then the signs.
+        for (int pass2 = 0; pass2 < 2; ++pass2) {
+            SDL_GPUGraphicsPipeline* pipe = pass2 ? signShadowPipe_ : roadShadowPipe_;
+            if (!pipe) continue;
+            SDL_BindGPUGraphicsPipeline(pass, pipe);
+            for (const Mesh* m : pass2 ? signList_ : drawList_) {
+                if (!meshBox(*m, k)) continue;
+                ObjU ou{{(float)(m->ox - cam.xy.x), (float)(m->oy - cam.xy.y), (float)(-cam.z), 0}};
+                SDL_PushGPUVertexUniformData(cmd, 1, &ou, sizeof(ou));
+                SDL_GPUBufferBinding vb{m->vb, 0};
+                SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+                SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
+            }
+        }
+        trees.drawShadow(cmd, pass, shadows.viewProj(k), shadows.p.distance > trees.p.slice8Dist);
+        SDL_EndGPURenderPass(pass);
+    }
+}
+
+void View3D::fillLit(Shadows::U& u) const {
+    shadows.fill(u);
+    sky.cloudShadowParams(u.cloud, cam.xy.x, cam.xy.y, cam.z);
+    u.jit[0] = temporal ? 1.0f : 0.0f, u.jit[1] = (float)(frame_ % 1024);
+}
+
+void View3D::renderRays(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* hdr, uint32_t w, uint32_t h) {
+    if (!shadows.active() || wireframe || !sceneDist_) return;
+    Shadows::U su;
+    fillLit(su);
+    Rays::Frame f{};
+    f.f = skyF_, f.r = skyR_, f.u = skyU_;
+    f.viewProj = viewProj_;
+    f.camX = cam.xy.x, f.camY = cam.xy.y, f.camZ = cam.z;
+    f.sun = sky.sun();
+    for (int k = 0; k < 3; ++k) f.sunLin[k] = std::pow(std::max(0.0f, sky.light().sunCol[k]), 2.2f);  // (display to linear)
+    f.shadowU = &su;
+    f.shadowUSize = sizeof su;
+    f.shadowMap = shadows.binding();
+    f.cloudShadow = sky.cloudShadow();
+    f.reach = shadows.p.distance;
+    rays.render(cmd, hdr, sceneDist_, w, h, f);
+}
+
+bool View3D::renderAo(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, uint32_t w, uint32_t h, bool taa) {
+    if (wireframe || !sceneColor_ || !sceneDist_) return false;
+    Ssao::Frame f{};
+    f.f = skyF_, f.r = skyR_, f.u = skyU_;
+    f.viewProj = viewProj_;
+    f.jitter[0] = jitter[0], f.jitter[1] = jitter[1];
+    f.camX = cam.xy.x, f.camY = cam.xy.y, f.camZ = cam.z;
+    f.taa = taa;
+    return ssao.render(cmd, sceneColor_, target, sceneDist_, w, h, f);
+}
+
+void View3D::setScene(Gpu& gpu, SDL_GPUTexture* color, SDL_GPUTexture* dist, uint32_t w, uint32_t h) {
+    sceneColor_ = color, sceneDist_ = dist;
+    if (ssr_) SDL_ReleaseGPUTexture(gpu.device(), ssr_);
+    ssrW_ = std::max(1u, (w + 1) / 2), ssrH_ = std::max(1u, (h + 1) / 2);
+    ssr_ = gpu.texture(ssrW_, ssrH_, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+}
+
+void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const std::function<void()>& endOpaque,
+                    const std::function<SDL_GPURenderPass*()>& beginSeeThrough) {
     FrameU fu{};
     std::memcpy(fu.viewProj, viewProj_, sizeof(viewProj_));
+    fu.cam[0] = (float)gCurveK;  // (the Earth's curvature)
     fu.cam[2] = (float)cam.z;
     fu.cam[3] = T_ ? (float)T_->waterLevel : 0.0f;
     detailParams(fu.detail);
     fu.detail[2] = (float)(2.0 * std::tan(0.5 * cam.fovY) / std::max(1.0, viewPixelsH));  // (the wires: m a pixel covers per m away)
     FragU fr{};
-    fr.sun[0] = kSun[0];
-    fr.sun[1] = kSun[1];
-    fr.sun[2] = kSun[2];
-    fr.fogColor[0] = kSky[0];
-    fr.fogColor[1] = kSky[1];
-    fr.fogColor[2] = kSky[2];
+    for (int k = 0; k < 3; ++k) fr.sun[k] = sky.sun()[k], fr.fogColor[k] = sky.fog()[k];
+    {  // (every lit shader's slot 1, for the whole pass: the sky's light, the shadows)
+        struct { SkyLight s; Shadows::U sh; } lu;
+        lu.s = sky.light();
+        fillLit(lu.sh);
+        SDL_PushGPUFragmentUniformData(cmd, 1, &lu, sizeof(lu));
+    }
+    const SDL_GPUTextureSamplerBinding shadowMaps[2] = {shadows.binding(), sky.cloudShadow()};  // (the clouds' after the sun's, in every lit shader)
+    const SDL_GPUTextureSamplerBinding& shadowMap = shadowMaps[0];
     fr.ground[0] = groundTexture && grassDiff_ ? 1.0f : 0.0f;
     fr.ground[1] = std::max(0.25f, groundTile), fr.ground[2] = std::max(1.0f, groundScaleFrom), fr.ground[3] = groundNormal;
     std::memcpy(fr.groundMore, grassMean_, sizeof(fr.groundMore));
@@ -2604,25 +3002,43 @@ void View3D::render(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass) {
             SDL_BindGPUFragmentSamplers(pass, 0, gt, 3);
         }
     };
-    const SDL_GPUTextureSamplerBinding coverTex[2] = {{cover_, clampLinear_}, {slope_, clampLinear_}};
+    const SDL_GPUTextureSamplerBinding coverTex[4] = {{cover_, clampLinear_}, {slope_, clampLinear_}, {canopyCol_, repeat_}, {canopyNrm_, repeat_}};
+    // (--profile: the pass ended and begun again between the things in it; the frame's uniforms pushed again)
+    auto split = [&](const char* n) {
+        if (!profSplit) return;
+        pass = profSplit(cmd, n);
+        SDL_PushGPUVertexUniformData(cmd, 0, &fu, sizeof(fu));
+        SDL_PushGPUFragmentUniformData(cmd, 0, &fr, sizeof(fr));
+        struct { SkyLight s; Shadows::U sh; } lu;
+        lu.s = sky.light();
+        fillLit(lu.sh);
+        SDL_PushGPUFragmentUniformData(cmd, 1, &lu, sizeof(lu));
+    };
+    split("(opaque: cleared, stored)");
+    split("(opaque: an empty split: each opaque line's overhead)");
     if (wireframe || !terrainFastPipe_) {
         SDL_BindGPUGraphicsPipeline(pass, wireframe && terrainWirePipe_ ? terrainWirePipe_ : terrainPipe_);
         bindGround();
-        SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 2);
+        SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 4);
+        SDL_BindGPUFragmentSamplers(pass, 7, shadowMaps, 2);
         drawNodes(false, fineG, coarseG);
     } else {
         SDL_BindGPUGraphicsPipeline(pass, terrainFastPipe_);
         bindGround();
-        SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 2);
+        SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 4);
+        SDL_BindGPUFragmentSamplers(pass, 7, shadowMaps, 2);
         drawNodes(false, fineG, coarseG, 0);
         SDL_BindGPUGraphicsPipeline(pass, terrainPipe_);
         bindGround();
-        SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 2);
+        SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 4);
+        SDL_BindGPUFragmentSamplers(pass, 7, shadowMaps, 2);
         drawNodes(false, fineG, coarseG, 1);
     }
 
+    split("opaque: terrain");
     SDL_BindGPUGraphicsPipeline(pass, wireframe && roadWirePipe_ ? roadWirePipe_ : roadPipe_);
     bindGround();  // (a dirt track's grass)
+    SDL_BindGPUFragmentSamplers(pass, 3, shadowMaps, 2);
     for (const Mesh* m : drawList_) {
         ObjU ou{{(float)(m->ox - cam.xy.x), (float)(m->oy - cam.xy.y), (float)(-cam.z), 0}};
         SDL_PushGPUVertexUniformData(cmd, 1, &ou, sizeof(ou));
@@ -2630,22 +3046,12 @@ void View3D::render(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass) {
         SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
         SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
     }
-    // Power line wires: see-through (a far one fades), after everything opaque but the grass.
-    if (powerWirePipe_ && !wireList_.empty()) {
-        SDL_BindGPUGraphicsPipeline(pass, powerWirePipe_);
-        for (const Mesh* m : wireList_) {
-            ObjU ou{{(float)(m->ox - cam.xy.x), (float)(m->oy - cam.xy.y), (float)(-cam.z), 0}};
-            SDL_PushGPUVertexUniformData(cmd, 1, &ou, sizeof(ou));
-            SDL_GPUBufferBinding vb{m->vb, 0};
-            SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
-            SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
-        }
-    }
     // Sign panels: cut out of their pictures (alpha to coverage).
     if (signPipe_ && !signList_.empty()) {
         SDL_BindGPUGraphicsPipeline(pass, signPipe_);
         SDL_GPUTextureSamplerBinding tb{signAtlas_, signSampler_};
         SDL_BindGPUFragmentSamplers(pass, 0, &tb, 1);
+        SDL_BindGPUFragmentSamplers(pass, 1, shadowMaps, 2);
         for (const Mesh* m : signList_) {
             ObjU ou{{(float)(m->ox - cam.xy.x), (float)(m->oy - cam.xy.y), (float)(-cam.z), 0}};
             SDL_PushGPUVertexUniformData(cmd, 1, &ou, sizeof(ou));
@@ -2655,20 +3061,95 @@ void View3D::render(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass) {
         }
     }
     // Grass (its own uniforms; the water's pipeline pushes its own again).
-    grass.draw(cmd, pass, viewProj_, kSun, kSky, fr.params[0], wireframe);
-    flowers.draw(cmd, pass, viewProj_, kSun, kSky, fr.params[0], wireframe);
-    trees.draw(cmd, pass, viewProj_, kSun, kSky, fr.params[0], wireframe);
-    SDL_PushGPUVertexUniformData(cmd, 0, &fu, sizeof(fu));
-    SDL_PushGPUFragmentUniformData(cmd, 0, &fr, sizeof(fr));
+    split("opaque: roads, bridges, signs");
+    grass.draw(cmd, pass, viewProj_, sky.sun(), sky.fog(), fr.params[0], wireframe);
+    split("opaque: grass");
+    flowers.draw(cmd, pass, viewProj_, sky.sun(), sky.fog(), fr.params[0], wireframe);
+    split("opaque: flowers");
+    trees.draw(cmd, pass, viewProj_, sky.sun(), sky.fog(), fr.params[0], wireframe);
+    split("opaque: trees");
+    // The sky where nothing opaque is (before the see-through water and wires),
+    // then the clouds over everything drawn, at their own depth: in front of a
+    // far mountain, behind a near one.
+    if (!wireframe) {
+        sky.draw(cmd, pass, skyF_, skyR_, skyU_, cam.xy.x, cam.xy.y, cam.z, viewPixelsH);
+        sky.drawClouds(cmd, pass, skyF_, skyR_, skyU_, cam.xy.x, cam.xy.y, cam.z, viewPixelsH, 0.5);
+    }
+    // The opaque pass ends (its colour and distances resolved for the water to read); the see-through one begins.
+    endOpaque();
+    auto pushFrame = [&] {
+        SDL_PushGPUVertexUniformData(cmd, 0, &fu, sizeof(fu));
+        SDL_PushGPUFragmentUniformData(cmd, 0, &fr, sizeof(fr));
+        struct { SkyLight s; Shadows::U sh; } lu;
+        lu.s = sky.light();
+        fillLit(lu.sh);
+        SDL_PushGPUFragmentUniformData(cmd, 1, &lu, sizeof(lu));
+    };
+    Water::U wu;
+    {
+        float det[4];
+        detailParams(det);
+        water.fill(wu, viewProj_, det, (double)SDL_GetTicks() / 1000.0, sky.cubeReady());
+    }
+    const GridSet wg{kWaterMesh, waterVB_, waterIB_, waterIndices_, waterHalfVB_, waterHalfIB_, waterHalfIndices_};
+    // The reflections, traced at half the resolution in a pass of their own
+    // (the water's mesh again: each pixel's waves and reflected ray as the
+    // water's pass has them; premultiplied by how sure the hit is).
+    const bool trace = drawWater && sceneColor_ && sceneDist_ && ssr_ && waterTracePipe_ && water.p.reflections && !wireframe;
+    if (trace) {
+        SDL_GPUColorTargetInfo ct{};
+        ct.texture = ssr_;
+        ct.clear_color = {0, 0, 0, 0};
+        ct.load_op = SDL_GPU_LOADOP_CLEAR;
+        ct.store_op = SDL_GPU_STOREOP_STORE;
+        pass = SDL_BeginGPURenderPass(cmd, &ct, 1, nullptr);
+        pushFrame();
+        SDL_BindGPUGraphicsPipeline(pass, waterTracePipe_);
+        const SDL_GPUTextureSamplerBinding wt[7] = {water.waves(), {sceneColor_, clampLinear_}, {sceneDist_, nearest_}, sky.cube(),
+                                                    {sceneColor_, clampLinear_}, shadowMap, shadowMaps[1]};  // (slot 5 unread here: ssr_ is the target)
+        SDL_BindGPUFragmentSamplers(pass, 1, wt, 7);
+        SDL_PushGPUFragmentUniformData(cmd, 2, &wu, sizeof(wu));
+        drawNodes(true, wg, wg);
+        SDL_EndGPURenderPass(pass);
+        if (profMark) profMark(cmd, "water: reflections trace (half)");
+    }
+    pass = beginSeeThrough();
+    if (!pass) return;
+    pushFrame();
     // The water last, see-through, over the ground and the roads (piers,
     // abutments) already drawn; where it's under the ground the depth test
     // throws it out before it's shaded.
     waterDrawn_ = 0;
     waterTris_ = 0;
-    if (drawWater) {
+    if (drawWater && sceneColor_ && sceneDist_) {
         SDL_BindGPUGraphicsPipeline(pass, wireframe && waterWirePipe_ ? waterWirePipe_ : waterPipe_);
-        const GridSet w{kWaterMesh, waterVB_, waterIB_, waterIndices_, waterHalfVB_, waterHalfIB_, waterHalfIndices_};
-        drawNodes(true, w, w);
+        // Its textures after the heights (drawNodes binds those): waves, the opaque pass's colour and distances, the sky's cube, the shadows.
+        // Its textures after the heights (drawNodes binds those): waves, the opaque pass's colour and distances, the sky's cube,
+        // the reflections traced (none: the opaque colour, read with no weight), the shadows.
+        wu.more[0] = trace ? 1.0f : 0.0f;
+        const SDL_GPUTextureSamplerBinding wt[7] = {water.waves(), {sceneColor_, clampLinear_}, {sceneDist_, nearest_}, sky.cube(),
+                                                    {trace ? ssr_ : sceneColor_, clampLinear_}, shadowMap, shadowMaps[1]};
+        SDL_BindGPUFragmentSamplers(pass, 1, wt, 7);
+        SDL_PushGPUFragmentUniformData(cmd, 2, &wu, sizeof(wu));
+        drawNodes(true, wg, wg);
+    }
+    // Wind lines: see-through, no depth writes, in the air over all of it.
+    {
+        const SkyLight L = sky.light();
+        windLines.draw(cmd, pass, viewProj_, L.sunCol, L.ambCol, fu.detail[2]);
+        pushFrame();  // (it pushed its own block into the vertex slot the frame's in: the wires after it read that)
+    }
+    // Power line wires: see-through (a far one fades), last of all: they write no depth, so whatever
+    // is drawn after them (foliage behind them, the water) would paint over them.
+    if (powerWirePipe_ && !wireList_.empty()) {
+        SDL_BindGPUGraphicsPipeline(pass, powerWirePipe_);
+        for (const Mesh* m : wireList_) {
+            ObjU ou{{(float)(m->ox - cam.xy.x), (float)(m->oy - cam.xy.y), (float)(-cam.z), 0}};
+            SDL_PushGPUVertexUniformData(cmd, 1, &ou, sizeof(ou));
+            SDL_GPUBufferBinding vb{m->vb, 0};
+            SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+            SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
+        }
     }
 }
 

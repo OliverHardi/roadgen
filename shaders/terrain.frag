@@ -7,7 +7,8 @@ layout(location = 4) in float vWater;   // the water surface here
 layout(location = 5) in vec2 vWorld;    // world position modulo 4096 m
 layout(location = 6) in vec2 vCanopy;   // the canopy: woods' cover (the mesh's: coarse), its rise (0..1)
 layout(location = 7) in vec3 vNodeUV;   // position across the node, its tile's layer
-layout(location = 8) in float vMorph;   // how far into its morph to the coarser level (0..1)
+layout(location = 8) in float vMorph;
+layout(location = 9) in float vBank;    // how high over the water nearby (m)   // how far into its morph to the coarser level (0..1)
 // params: fog density, water level, wireframe, portal count. Portals: per
 // tunnel mouth, (face centre - camera xy, crown - camera z, half width) and
 // (direction into the tunnel, the vault's rise, its walls' height) and
@@ -25,7 +26,11 @@ layout(set = 2, binding = 1) uniform sampler2D uGrassPlain;  // ... the same, pl
 layout(set = 2, binding = 3) uniform sampler2DArray uCover;  // the woods' cover for trees, fine (128^2 a tile), for the canopy's colour
 layout(set = 2, binding = 2) uniform sampler2D uGrassNrm;    // ... and normals (tangent space, OpenGL convention: +y up the image; trilinear)
 layout(set = 2, binding = 4) uniform sampler2DArray uSlope;  // the ground's slope (dz/dx, dz/dy) per height sample, per tile (linear)
+layout(set = 2, binding = 5) uniform sampler2D uCanopyTex;   // the woods from above, tiling (view3d.cpp: makeCanopyTexture): colour multiplier, halved
+layout(set = 2, binding = 6) uniform sampler2D uCanopyNrm;   // ... its normals (world: x, y up the tile)
 layout(location = 0) out vec4 frag;
+layout(location = 1) out vec2 fragDist;  // how far (m): the water's reflections and refraction read it (view3d.cpp); the share of
+                                          // the pixel the sky's light makes, times how much AO it takes (ssao.cpp)
 
 vec3 ramp(float h) {
     const float H[7] = float[](0.0, 150.0, 400.0, 800.0, 1300.0, 1800.0, 2300.0);
@@ -66,6 +71,15 @@ float vnoise(vec2 p, float cell) {
     float a = hash(c, period), b = hash(c + vec2(1, 0), period), d = hash(c + vec2(0, 1), period), e = hash(c + vec2(1, 1), period);
     return mix(mix(a, b, u.x), mix(d, e, u.x), u.y);
 }
+// The grass's share by the water (1 clear of it): it starts a varying
+// height over the surface, 0.15 to 0.85 m in patches, so the bank shows
+// dirt and sand between tongues of grass, not a cut along the waterline.
+// (The same in terrain.frag and scatter.comp.)
+float bank(float dh, vec2 w) {
+    float n = 0.65 * vnoise(w + vec2(733.0, 191.0), 11.0) + 0.35 * vnoise(w + vec2(97.0, 613.0), 4.0);
+    float reach = 0.5 + 0.35 * n;
+    return smoothstep(0.4 * reach, reach + 0.2, dh);
+}
 float grassEdge(float c, vec2 w) {
     if (c <= 0.0) return 0.0;
     float n = 0.6 * vnoise(w + vec2(211.0, 37.0), 3.0) + 0.4 * vnoise(w + vec2(59.0, 401.0), 1.2);
@@ -79,6 +93,61 @@ vec4 groundSample(sampler2D t, Scale sc, vec2 offset) {
     return mix(a, b, sc.f);
 }
 
+// The sky's light (sky.cpp; 1 at the reference sun) and the fog toward the sun.
+layout(set = 3, binding = 1) uniform SkyU { vec4 uSunCol; vec4 uAmbCol; vec4 uFogSun; mat4 uShadowM[3]; vec4 uShadowTexel; vec4 uShadowOn; vec4 uCloudSh; vec4 uJit; };
+// The sun's shadows (shadows.cpp: three cascades, camera-relative; texel
+// sizes (m) and the fade's start; on, out to (m), filter width (uv), strength).
+// The point is moved off its surface (along its normal and toward the sun) by
+// a texel or so first, so a surface doesn't shadow itself.
+layout(set = 2, binding = 7) uniform sampler2DArrayShadow uShadowMap;
+// The clouds' shadow (sky.cpp): what of the sunlight gets through the
+// cumulus over the point, from a map of it laid on the clouds' base round
+// the camera (the sun's ray from the point up to the base finds its texel).
+// uCloudSh: the base over the camera (m), strength (0: none), the camera from the map's middle (in its sizes).
+layout(set = 2, binding = 8) uniform sampler2D uCloudShadow;
+float cloudAt(vec3 rel) {
+    if (uCloudSh.y <= 0.0 || rel.z > uCloudSh.x) return 1.0;
+    vec3 L = normalize(uSun.xyz);
+    vec2 q = (rel.xy + L.xy * ((uCloudSh.x - rel.z) / max(L.z, 0.03))) * (1.0 / 120000.0) + uCloudSh.zw;  // (the map: 120 km across)
+    float edge = 1.0 - smoothstep(0.4, 0.5, max(abs(q.x), abs(q.y)));
+    return mix(1.0, texture(uCloudShadow, q + 0.5).r, uCloudSh.y * edge);
+}
+float shadowMapAt(vec3 rel, vec3 n);
+float shadowAt(vec3 rel, vec3 n) { return shadowMapAt(rel, n) * cloudAt(rel); }
+float shadowMapAt(vec3 rel, vec3 n) {
+    if (uShadowOn.x < 0.5) return 1.0;
+    float d = length(rel);
+    if (d >= uShadowOn.y) return 1.0;
+    vec3 L = normalize(uSun.xyz);
+    for (int k = 0; k < 3; ++k) {
+        float tx = uShadowTexel[k];
+        vec4 c = uShadowM[k] * vec4(rel + n * (1.5 * tx) + L * (0.5 * tx), 1.0);
+        // (Inside its square and its depth too: from high up a near cascade hangs in the air, and
+        // the ground in its square lies past its far side, which would read as all in shadow.)
+        if (max(abs(c.x), abs(c.y)) < 0.98 && c.z < 1.0) {
+            vec2 uv = vec2(0.5 + 0.5 * c.x, 0.5 - 0.5 * c.y);
+            float o = 0.5 * uShadowOn.z;
+            float s;
+            if (uJit.x > 0.5) {  // (TAA blends it: one look, turned a pixel and a frame on, as far out as the four's)
+                float a = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy + 5.588238 * uJit.y, vec2(0.06711056, 0.00583715))));
+                s = 4.0 * texture(uShadowMap, vec4(uv + o * 1.4142 * vec2(cos(a), sin(a)), float(k), c.z));
+            } else
+                s = texture(uShadowMap, vec4(uv + vec2(-o, -o), float(k), c.z)) + texture(uShadowMap, vec4(uv + vec2(o, -o), float(k), c.z)) +
+                    texture(uShadowMap, vec4(uv + vec2(-o, o), float(k), c.z)) + texture(uShadowMap, vec4(uv + vec2(o, o), float(k), c.z));
+            s = mix(0.25 * s, 1.0, smoothstep(uShadowTexel.w, uShadowOn.y, d));
+            return 1.0 - uShadowOn.w * (1.0 - s);
+        }
+    }
+    return 1.0;
+}
+// The scene is drawn in linear light (HDR; exposed and tone-mapped after,
+// post.cpp): colours worked out the old way, as display values, go over by
+// their gamma. The fog colours are linear (sky.cpp), but the fog is mixed
+// in as it always was, over display values (by gamma alone, so fully
+// fogged is the sky's own linear colour at the horizon).
+vec3 toLinear(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
+vec3 toDisplay(vec3 c) { return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)); }
+vec3 fogAt(vec3 rel) { return mix(uFogColor.rgb, uFogSun.rgb, pow(0.5 + 0.5 * dot(normalize(rel), normalize(uSun.xyz)), uFogSun.w)); }
 void main() {
 #ifndef NO_PORTALS
     // A tunnel's opening: no ground in front of its face or just inside,
@@ -121,11 +190,19 @@ void main() {
     //   beds:  sand to silt under lakes and the sea
     vec3 c = ramp(vHeight) * 0.85;
     float flat_ = 1.0 - smoothstep(0.30, 0.50, 1.0 - n.z);
-    float clear = smoothstep(0.1, 0.6, vHeight - vWater);  // (clear of the water's edge)
-    float wGrass = flat_ * (1.0 - smoothstep(300.0, 700.0, vHeight)) * clear;
+    float dh = vBank;  // over the water nearby
+    float clear = dh > 3.0 ? 1.0 : bank(dh, vWorld);  // (clear of the water's edge)
+    // The bank under the grass: dirt and sand in patches, damp just over
+    // the water (and on under it: the bed's shore).
+    // (Sand more toward the water, dirt toward the grass; grit near by.)
+    float sandy = 0.7 * vnoise(vWorld + vec2(41.0, 977.0), 7.0) + 0.3 * vnoise(vWorld + vec2(503.0, 29.0), 2.0) + 0.7 * (1.0 - smoothstep(0.1, 1.2, dh)) - 0.35;
+    float grit = (0.12 * vnoise(vWorld + vec2(7.0, 3.0), 0.6) + 0.08 * vnoise(vWorld + vec2(1.0, 9.0), 0.2)) * (1.0 - smoothstep(25.0, 70.0, dist));
+    vec3 shoreCol = mix(vec3(0.36, 0.29, 0.21), vec3(0.63, 0.57, 0.43), smoothstep(-0.2, 0.2, sandy)) * (0.95 + grit);
+    if (dh < 3.0) c = mix(shoreCol * mix(0.6, 1.0, smoothstep(0.0, 0.35, dh)), c, smoothstep(1.5, 3.0, dh));
+    float wGrass = flat_ * (1.0 - smoothstep(300.0, 700.0, vHeight));
     float trees = vForest * (1.0 - smoothstep(1300.0, 1900.0, vHeight));
-    float wWoods = trees * flat_ * clear;
-    if (wGrass > 0.0 || wWoods > 0.0) {
+    float wWoods = trees * flat_;
+    if ((wGrass > 0.0 || wWoods > 0.0) && clear > 0.0) {
         vec3 g = c;  // (placeholder: the palette's green)
         vec3 gn = n;
         if (uGround.x > 0.5) {
@@ -158,14 +235,17 @@ void main() {
             gust *= gust;
             gn = normalize(gn + vec3(wd * (0.25 + 0.75 * gust) * wr, 0.0));
         }
-        float w = grassEdge(max(wGrass, wWoods), vWorld);
+        float w = grassEdge(max(wGrass, wWoods), vWorld) * clear;
         c = mix(c, g * uGrassMul.rgb, w);
         nl = normalize(mix(n, gn, w));
     }
-    // The canopy (past the trees): the woods seen from afar, crowns about
-    // crownSize across, each a lit dome with dark gaps between, its edge
-    // broken up by noise; the pattern fades to its mean as a pixel covers
-    // several crowns.
+    // The canopy (past the trees): the woods seen from afar, a texture of
+    // crowns from above (tiling every 128 crown sizes; anisotropic, so it keeps
+    // its grain at a glancing angle, and averages to the slices' mean colour
+    // only where a pixel covers many crowns), lit by its own normals (each
+    // crown's sunny and shaded side), varied over stands so the repeat
+    // doesn't show.
+    vec2 wdx = dFdx(vWorld), wdy = dFdy(vWorld);  // (out here: the derivatives in uniform control)
     float wCanopy = 0.0;
     if (vCanopy.y > 0.0) {
         float cov = texture(uCover, vec3(vNodeUV.xy, floor(vNodeUV.z + 0.5))).r;  // (per pixel: the mesh is far coarser)
@@ -173,42 +253,30 @@ void main() {
         wCanopy = edge * vCanopy.y;
     }
     if (wCanopy > 0.0) {
-        float cs = 4096.0 / max(1.0, floor(4096.0 / uCanopyMore.x + 0.5));  // (divides 4096: no seam where vWorld wraps)
-        vec2 q = vWorld / cs, ci = floor(q), f = q - ci;
-        float best = 9.0, bh = 0.0;
-        vec2 bo = vec2(0.0);
-        for (int dy = -1; dy <= 1; ++dy)
-            for (int dx = -1; dx <= 1; ++dx) {
-                vec2 cc = ci + vec2(dx, dy);
-                float h1 = hash(cc, 4096.0 / cs) * 0.5 + 0.5, h2 = hash(cc + vec2(17.0, 5.0), 4096.0 / cs) * 0.5 + 0.5;
-                vec2 o = vec2(dx, dy) + vec2(0.2 + 0.6 * h1, 0.2 + 0.6 * h2) - f;
-                float dd = dot(o, o);
-                if (dd < best) best = dd, bh = h1, bo = o;
-            }
-        float r = 0.55 + 0.25 * bh;
-        float t = sqrt(best) / r;
-        float dome = sqrt(max(0.0, 1.0 - t * t));
-        vec3 cn = normalize(vec3(-bo / r, max(dome, 0.2)));
-        float lit = max(dot(cn, normalize(uSun.xyz)), 0.0);
-        float crown = t < 1.0 ? mix(0.55, 1.15, lit) * (0.85 + 0.3 * bh) : 0.3;
-        float fp = length(fwidth(vWorld)) / cs;
-        float detail = 1.0 - smoothstep(0.3, 0.9, fp);
-        float shade = mix(1.0, crown / 0.78, uCanopyMore.y * detail);
-        shade *= 1.0 + 0.12 * vnoise(vWorld + vec2(5.0, 300.0), 128.0);
-        c = mix(c, uCanopyCol.rgb * shade, wCanopy);
-        nl = normalize(mix(nl, normalize(n + vec3(0.0, 0.0, 1.0)), wCanopy));
+        float P = 4096.0 / max(1.0, floor(4096.0 / (128.0 * uCanopyMore.x) + 0.5));  // (divides 4096: no seam where vWorld wraps)
+        vec2 uvc = vWorld / P, gx = wdx / P, gy = wdy / P;
+        vec3 m = textureGrad(uCanopyTex, uvc, gx, gy).rgb * 2.0;
+        m = mix(vec3(1.0), m, uCanopyMore.y);
+        m *= 1.0 + 0.22 * vnoise(vWorld + vec2(5.0, 300.0), 128.0) + 0.16 * vnoise(vWorld + vec2(77.0, 9.0), 512.0);  // (its own 4 km period: each repeat of the tile differs)
+        vec3 tn = textureGrad(uCanopyNrm, uvc, gx, gy).xyz * 2.0 - 1.0;
+        vec3 cn = normalize(vec3(tn.xy * uCanopyMore.y + n.xy, max(tn.z, 0.05)));
+        c = mix(c, uCanopyCol.rgb * m, wCanopy);
+        nl = normalize(mix(nl, cn, wCanopy));
     }
     float wRock = smoothstep(0.45, 0.75, 1.0 - n.z) * (1.0 - wCanopy);  // steep
     c = mix(c, vec3(0.42, 0.40, 0.37), wRock);
     nl = normalize(mix(nl, n, wRock));
-    // Lake and sea beds (under the water pass): sand at the shore, silt deeper.
+    // Lake, river and sea beds (under the water pass): the shore's dirt and
+    // sand, wet, going over to silt deeper.
     if (vHeight < vWater) {
         float depth = clamp((vWater - vHeight) / 30.0, 0.0, 1.0);
-        c = mix(vec3(0.62, 0.58, 0.44), vec3(0.36, 0.34, 0.28), depth);
+        c = mix(shoreCol * 0.6, vec3(0.36, 0.34, 0.28), smoothstep(0.0, 0.4, depth));
     }
-    float diff = max(dot(nl, normalize(uSun.xyz)), 0.0);
-    c *= 0.38 + 0.72 * diff;
+    float diff = max(dot(nl, normalize(uSun.xyz)), 0.0) * shadowAt(vRel, n);
+    vec3 amb = 0.38 * uAmbCol.rgb, lit = amb + 0.72 * diff * uSunCol.rgb;
+    c *= lit;
     if (uParams.z > 0.5) c = c * 0.55 + 0.25;  // wireframe: lighter lines against the sky
     float f = 1.0 - exp(-length(vRel) * uParams.x);
-    frag = vec4(mix(c, uFogColor.rgb, f), 1.0);
+    frag = vec4(toLinear(mix(c, toDisplay(fogAt(vRel)), f)), 1.0);
+    fragDist = vec2(length(vRel), dot(amb, vec3(0.2126, 0.7152, 0.0722)) / max(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 1e-4) * (1.0 - f));
 }

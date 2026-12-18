@@ -17,6 +17,12 @@
 
 namespace rg {
 
+// The opaque 3D pass's second target: each pixel's distance from the camera
+// (m), resolved with the colour for the water's reflections and refraction.
+inline constexpr SDL_GPUTextureFormat kSceneDistFormat = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;  // distance (m), the sky light's share times how much AO it takes
+// The 3D scene's colour: linear light, past 1 (exposed and tone-mapped after: post.hpp).
+inline constexpr SDL_GPUTextureFormat kHdrFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+
 class Gpu {
 public:
     bool init(SDL_Window* window, bool claimWindow);

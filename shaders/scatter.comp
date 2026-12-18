@@ -69,6 +69,15 @@ float vnoise(vec2 p, float cell) {
 }
 // The grass cover's edge broken up by noise (as terrain.frag has it): from
 // the cover (0..1) to how grassy the ground is at w.
+// The grass's share by the water (1 clear of it): it starts a varying
+// height over the surface, 0.15 to 0.85 m in patches, so the bank shows
+// dirt and sand between tongues of grass, not a cut along the waterline.
+// (The same in terrain.frag and scatter.comp.)
+float bank(float dh, vec2 w) {
+    float n = 0.65 * vnoise(w + vec2(733.0, 191.0), 11.0) + 0.35 * vnoise(w + vec2(97.0, 613.0), 4.0);
+    float reach = 0.5 + 0.35 * n;
+    return smoothstep(0.4 * reach, reach + 0.2, dh);
+}
 float grassEdge(float c, vec2 w) {
     if (c <= 0.0) return 0.0;
     float n = 0.6 * vnoise(w + vec2(211.0, 37.0), 3.0) + 0.4 * vnoise(w + vec2(59.0, 401.0), 1.2);
@@ -140,7 +149,19 @@ void main() {
     // thinner under the woods.
     float e = grassEdge(mask, w);
     if (e <= 0.01) return;
-    vec2 hf = S(local * 0.5, layer).rg;
+    vec4 hs = S(local * 0.5, layer);
+    vec2 hf = hs.rg;
+    // How high over the water nearby (as the ground has it: each sample's, see the tile build).
+    vec2 bf = floor(local * 0.5), bw = local * 0.5 - bf;
+    ivec2 bi = ivec2(bf);
+    vec4 b00 = T(bi, layer), b10 = T(bi + ivec2(1, 0), layer), b01 = T(bi + ivec2(0, 1), layer), b11 = T(bi + ivec2(1, 1), layer);
+    vec4 bb = vec4(b00.b, b10.b, b01.b, b11.b), bd = vec4(b00.r - b00.a, b10.r - b10.a, b01.r - b01.a, b11.r - b11.a);
+    bb = mix(bd, -bb - 1.0, lessThan(bb, vec4(-0.5)));
+    float bh = mix(mix(bb.x, bb.y, bw.x), mix(bb.z, bb.w, bw.x), bw.y);
+    if (bh < 3.0) {  // by the water: the bank's edge
+        e *= bank(bh, w);
+        if (e <= 0.01) return;
+    }
     float woods = clamp(hf.y, 0.0, 1.0) * (1.0 - smoothstep(1300.0, 1900.0, hf.x));
     float meadow = 0.6 * vnoise(w, 32.0) + 0.4 * vnoise(w, 8.0);
     float lush = smoothstep(-0.45, 0.35, meadow);

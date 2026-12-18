@@ -129,6 +129,7 @@ public:
     // After the uploads, before the render pass: the compute pass.
     void generate(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* heights, SDL_GPUSampler* nearest, double time);
     // In the scene's render pass.
+    void setShadowMap(SDL_GPUTextureSamplerBinding map, SDL_GPUTextureSamplerBinding clouds) { shadowMap_[0] = map, shadowMap_[1] = clouds; }  // (the lit shader's only sampler)
     void draw(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float viewProj[16], const float sun[3], const float fog[3],
               float fogDensity, bool wire);
 
@@ -146,6 +147,7 @@ public:
     uint32_t meshTriangles(int lod) const { return mesh_[lod].indices / 3; }
 
 private:
+    SDL_GPUTextureSamplerBinding shadowMap_[2]{};  // (and the clouds' shadow)
     struct Chunk { float a[4], b[4]; int32_t c[4]; };
     struct CompU { float planes[5][4], cam[4], detail[4], keep[4], shape[4], look[4], lod[4]; uint32_t cap[4]; float wind[4], color[4], base[4], dryCol[4], texMean[4], mul[4], clump[4]; };
     struct Mesh { uint32_t firstIndex = 0, indices = 0; int32_t baseVertex = 0; };

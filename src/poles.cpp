@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "network.hpp"
@@ -459,6 +461,10 @@ std::vector<PoleLine> planPoles(const Road& r, const Stamp& st, const Terrain& T
         }
         if (cur.poles.size() >= 2) out.push_back(std::move(cur));
     }
+    if (std::getenv("RG_POLES"))  // (debugging: where the lines are)
+        for (const PoleLine& L : out)
+            std::printf("poles: %s, %zu, from (%.0f,%.0f) z %.1f to (%.0f,%.0f), dir %.2f %.2f\n", L.kind == kSteelTower ? "towers" : "wooden",
+                        L.poles.size(), L.poles[0].x, L.poles[0].y, L.poles[0].z, L.poles[1].x, L.poles[1].y, L.poles[0].dir.x, L.poles[0].dir.y);
     return out;
 }
 

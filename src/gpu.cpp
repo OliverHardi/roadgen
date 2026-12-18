@@ -60,6 +60,18 @@ bool Gpu::compile(const std::string& name, int stage, Shader& out) {
     std::stringstream ss;
     ss << f.rdbuf();
     std::string text = ss.str();
+    // #include "file" (a line of its own, from the shader directory, once each, not nested).
+    for (size_t at = text.find("#include \""); at != std::string::npos; at = text.find("#include \"", at)) {
+        const size_t q0 = at + 10, q1 = text.find('"', q0), eol = text.find('\n', at);
+        std::ifstream inc(std::string(RG_SHADER_DIR) + "/" + text.substr(q0, q1 - q0));
+        if (!inc || q1 == std::string::npos) {
+            std::fprintf(stderr, "shader %s: can't include %s\n", name.c_str(), text.substr(q0, q1 - q0).c_str());
+            return false;
+        }
+        std::stringstream is;
+        is << inc.rdbuf();
+        text.replace(at, (eol == std::string::npos ? text.size() : eol) - at, is.str());
+    }
     if (const size_t c = name.find(':'); c != std::string::npos) {  // the defines, after the #version line
         std::string defs;
         for (size_t a = c + 1; a <= name.size();) {

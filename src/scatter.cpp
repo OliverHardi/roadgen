@@ -1,4 +1,5 @@
 #include "scatter.hpp"
+#include "sky.hpp"
 
 #include <algorithm>
 #include <array>
@@ -58,7 +59,7 @@ std::vector<uint8_t> grassMask(const std::vector<float>& h, const std::vector<fl
     for (int j = 0; j < res; ++j)
         for (int i = 0; i < res; ++i) {
             const size_t q = (size_t)j * res + i;
-            const double clear = smooth(0.1, 0.6, h[q] - water[q]);  // clear of the water's edge
+            const double clear = smooth(0.0, 0.15, h[q] - water[q]);  // clear of the water (the bank's edge: the shaders' bank())
             const double gx = (H(i + 1, j) - H(i - 1, j)) / (2 * spc), gy = (H(i, j + 1) - H(i, j - 1)) / (2 * spc);
             const double steep = 1.0 - 1.0 / std::sqrt(1.0 + gx * gx + gy * gy);  // 1 - n.z
             const double flat = 1.0 - smooth(0.30, 0.50, steep);
@@ -297,8 +298,10 @@ SDL_GPUGraphicsPipeline* Scatter::pipeline(bool wire) {
     ci.depth_stencil_state.enable_depth_test = true;
     ci.depth_stencil_state.enable_depth_write = true;
     ci.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;  // reversed-Z
-    ci.target_info.color_target_descriptions = &ct;
-    ci.target_info.num_color_targets = 1;
+    SDL_GPUColorTargetDescription cts[2] = {ct, {}};
+    cts[1].format = kSceneDistFormat;  // (the opaque pass: colour and distance)
+    ci.target_info.color_target_descriptions = cts;
+    ci.target_info.num_color_targets = 2;
     ci.target_info.has_depth_stencil_target = true;
     ci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     slot = SDL_CreateGPUGraphicsPipeline(gpu_->device(), &ci);
@@ -652,7 +655,9 @@ void Scatter::draw(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const flo
         {p.rootColor[0], p.rootColor[1], p.rootColor[2], 0},
         {p.tipColor[0], p.tipColor[1], p.tipColor[2], 0}};
     SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof(fu));
+    if (shadowMap_[0].texture) SDL_BindGPUFragmentSamplers(pass, 0, shadowMap_, 2);  // (the shadow maps: its only samplers)
     struct { float viewProj[16], draw[4], petal[4][4], centre[4], petalVar[4]; } gu{};
+    gu.petalVar[1] = (float)gCurveK;
     for (int i = 0; i < 4; ++i)
         for (int k = 0; k < 3; ++k) gu.petal[i][k] = p.petalColor[i][k];
     for (int k = 0; k < 3; ++k) gu.centre[k] = p.centreColor[k];

@@ -9,6 +9,8 @@ layout(set = 1, binding = 0) uniform Frame { mat4 uViewProj; vec4 uCam; vec4 uDe
 layout(set = 1, binding = 1) uniform Obj { vec4 uOffset; };  // mesh origin - camera
 layout(location = 0) out vec3 vRel;
 layout(location = 1) out float vAlpha;
+// The Earth's curvature: the ground falls away from the camera by d^2 / 2R (126 m at 40 km), times the Sky's curvature setting.
+#define kCurve (uCam.x)
 void main() {
     vec3 rel = aPos + uOffset.xyz;
     float px = length(rel) * uDetail.z;
@@ -18,5 +20,6 @@ void main() {
     float l = length(across);
     across = l > 1e-6 ? across / l : vec3(0.0, 0.0, 1.0);
     vRel = rel + across * (aSide.x * w);
+    vRel.z -= dot(vRel.xy, vRel.xy) * kCurve;
     gl_Position = uViewProj * vec4(vRel, 1.0);
 }

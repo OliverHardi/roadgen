@@ -23,6 +23,8 @@
 #include <unordered_set>
 
 #include "gfx.hpp"
+#include "post.hpp"
+#include "taa.hpp"
 #include "view3d.hpp"
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -115,10 +117,20 @@ struct Options {
     int pan = 0;              // test: pan the 2D view for this many frames (hidden window), watching for hangs
     double panSpeed = 400;    // m per frame
     int bench = 0;            // with --shot: once ready, time this many frames with grass, as many without
+    int profile = 0;          // with --shot: once ready, time each pass of this many frames (each waited for), then the shot
     std::string grass;        // grass parameters, "name=value,..." (ScatterParams' fields)
     std::string flowers;      // wildflower parameters, the same way
     std::string trees;        // tree parameters (--trees), the same way
-    std::string benchWhat = "grass";  // what --bench toggles: grass, or ground (textures)
+    std::string sky;          // sky parameters (--sky hour=18.5,coverage=0.6)
+    std::string shadows;      // shadow parameters (--shadows distance=600,softness=1.5)
+    std::string water;        // water parameters (--water clarity=6,foam=0.5)
+    std::string post;         // exposure and tone (--post compensation=0.5,look=0)
+    std::string rays;         // light shafts (--rays strength=2,haze=1)
+    std::string ssao;         // ambient occlusion (--ssao radius=1.5,strength=1)
+    std::string windLines;    // wind lines (--wind-lines count=40,testSpeed=30)
+    int msaa = 1;             // samples a pixel (1, 2 or 4; TAA by default)
+    std::string taa;          // temporal anti-aliasing (--taa on=1,history=0.9; --aa taa: on, one sample)
+    std::string benchWhat = "grass";  // what --bench toggles: grass, ground (textures), trees or clouds
 };
 
 bool saveBMP(const std::string& path, int w, int h, const std::vector<uint8_t>& rgb) {
@@ -251,6 +263,8 @@ private:
     Gpu gpu_;
     Painter painter_;
     View3D v3_;
+    Post post_;  // the eye's exposure and the tone mapping (3D)
+    Taa taa_;    // temporal anti-aliasing (3D)
     bool view3d_ = false;
     void toggle3D();
     void input3D();
@@ -260,7 +274,14 @@ private:
     SDL_GPUTextureFormat colorFormat_ = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
     SDL_GPUSampleCount samples_ = SDL_GPU_SAMPLECOUNT_4;
     SDL_GPUTexture *msaa_ = nullptr, *depth_ = nullptr, *offscreen_ = nullptr;
+    // The opaque 3D pass's distances (multisampled with the colour), and both
+    // resolved for the water (its reflections and what's seen through it).
+    SDL_GPUTexture *distMsaa_ = nullptr, *sceneColor_ = nullptr, *sceneDist_ = nullptr;
+    // The 3D scene in linear light (HDR): drawn multisampled (hdrMsaa_), the
+    // whole of it resolved into hdr_ for the exposure and tone mapping.
+    SDL_GPUTexture *hdrMsaa_ = nullptr, *hdr_ = nullptr;
     uint32_t targetW_ = 0, targetH_ = 0, offW_ = 0, offH_ = 0;
+    uint32_t renderW_ = 0, renderH_ = 0;  // the 3D scene's (TAA's render scale; else the target's)
     void ensureTargets(uint32_t w, uint32_t h);
 
     Params P_, edit_;
@@ -307,6 +328,30 @@ private:
     std::unordered_set<EdgeKey, EdgeKeyHash> spurHostsDone_, spurFailed_;
     int trumpets_ = 0;
     int benchK_ = 0;
+    // --profile: each pass's time (submitted and waited for at its end), summed over the frames.
+    struct Prof {
+        bool active = false, started = false;
+        int k = 0;
+        uint64_t t = 0;
+        std::vector<std::string> names;
+        std::vector<double> ms;
+        std::vector<int> n;
+        void add(const char* name, double v) {
+            size_t i = 0;
+            while (i < names.size() && names[i] != name) ++i;
+            if (i == names.size()) names.push_back(name), ms.push_back(0), n.push_back(0);
+            ms[i] += v, n[i] += 1;
+        }
+    } prof_;
+    void profMark(SDL_GPUCommandBuffer*& cmd, const char* name, bool again = true) {
+        SDL_GPUFence* f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        SDL_WaitForGPUFences(gpu_.device(), true, &f, 1);
+        SDL_ReleaseGPUFence(gpu_.device(), f);
+        const uint64_t now = SDL_GetTicksNS();
+        prof_.add(name, (now - prof_.t) / 1e6);
+        prof_.t = now;
+        cmd = again ? SDL_AcquireGPUCommandBuffer(gpu_.device()) : nullptr;
+    }
     uint64_t benchT0_ = 0;
     double benchMs_[2] = {0, 0};
     int benchChunks_ = 0;
@@ -350,6 +395,7 @@ bool App::init(const Options& opt) {
     if (!win_) return false;
     if (!gpu_.init(win_, !shot)) return false;
     if (!shot) colorFormat_ = SDL_GetGPUSwapchainTextureFormat(gpu_.device(), win_);
+    samples_ = opt_.msaa <= 1 ? SDL_GPU_SAMPLECOUNT_1 : opt_.msaa == 2 ? SDL_GPU_SAMPLECOUNT_2 : SDL_GPU_SAMPLECOUNT_4;
     if (!SDL_GPUTextureSupportsSampleCount(gpu_.device(), colorFormat_, samples_)) samples_ = SDL_GPU_SAMPLECOUNT_1;
 
     IMGUI_CHECKVERSION();
@@ -364,10 +410,21 @@ bool App::init(const Options& opt) {
     ImGui_ImplSDLGPU3_Init(&ii);
 
     if (!painter_.init(gpu_, colorFormat_, samples_)) return false;
-    if (!v3_.init(gpu_, colorFormat_, samples_)) return false;
+    if (!SDL_GPUTextureSupportsSampleCount(gpu_.device(), kHdrFormat, samples_)) samples_ = SDL_GPU_SAMPLECOUNT_1;
+    if (!v3_.init(gpu_, kHdrFormat, samples_)) return false;
+    if (!post_.init(gpu_, colorFormat_, samples_)) std::fprintf(stderr, "post: no exposure or tone mapping\n");
+    if (!taa_.init(gpu_)) std::fprintf(stderr, "taa: none\n");
+    if (!opt_.taa.empty()) taa_.set(opt_.taa);
+    if (!opt_.post.empty()) post_.set(opt_.post);
+    if (!opt_.rays.empty()) v3_.rays.set(opt_.rays);
+    if (!opt_.ssao.empty()) v3_.ssao.set(opt_.ssao);
+    if (!opt_.windLines.empty()) v3_.windLines.set(opt_.windLines);
     if (!opt_.grass.empty()) v3_.grass.set(opt_.grass);
     if (!opt_.flowers.empty()) v3_.flowers.set(opt_.flowers);
     if (!opt_.trees.empty()) v3_.trees.set(opt_.trees);
+    if (!opt_.sky.empty()) v3_.sky.set(opt_.sky);
+    if (!opt_.shadows.empty()) v3_.shadows.set(opt_.shadows);
+    if (!opt_.water.empty()) v3_.water.set(opt_.water);
 
     unsigned n = std::max(2u, std::thread::hardware_concurrency() - 1);
     workers_ = std::make_unique<Workers>(n);
@@ -405,7 +462,9 @@ void App::shutdown() {
     if (workers_) workers_->shutdown();
     SDL_WaitForGPUIdle(gpu_.device());
     for (auto& [k, c] : chunks_) SDL_ReleaseGPUTexture(gpu_.device(), c.tex);
-    for (SDL_GPUTexture* t : {msaa_, depth_, offscreen_})
+    post_.shutdown();
+    taa_.shutdown();
+    for (SDL_GPUTexture* t : {msaa_, depth_, offscreen_, distMsaa_, sceneColor_, sceneDist_, hdrMsaa_, hdr_})
         if (t) SDL_ReleaseGPUTexture(gpu_.device(), t);
     painter_.shutdown();
     v3_.shutdown();
@@ -419,13 +478,24 @@ void App::shutdown() {
 }
 
 void App::ensureTargets(uint32_t w, uint32_t h) {
-    if (w == targetW_ && h == targetH_ && depth_) return;
-    for (SDL_GPUTexture* t : {msaa_, depth_})
+    // The 3D scene at TAA's render scale (it brings it up to the target's size), else the target's.
+    const float sc = taa_.p.on ? std::clamp(taa_.p.scale, 0.33f, 1.0f) : 1.0f;
+    const uint32_t rw = std::max(1u, (uint32_t)std::lround(w * sc)), rh = std::max(1u, (uint32_t)std::lround(h * sc));
+    if (w == targetW_ && h == targetH_ && rw == renderW_ && rh == renderH_ && depth_) return;
+    for (SDL_GPUTexture* t : {msaa_, depth_, distMsaa_, sceneColor_, sceneDist_, hdrMsaa_, hdr_})
         if (t) SDL_ReleaseGPUTexture(gpu_.device(), t);
+    hdrMsaa_ = samples_ != SDL_GPU_SAMPLECOUNT_1 ? gpu_.texture(rw, rh, kHdrFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, 1, samples_) : nullptr;
+    hdr_ = gpu_.texture(rw, rh, kHdrFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
     msaa_ = samples_ != SDL_GPU_SAMPLECOUNT_1 ? gpu_.texture(w, h, colorFormat_, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, 1, samples_) : nullptr;
-    depth_ = gpu_.texture(w, h, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, 1, samples_);
+    distMsaa_ = samples_ != SDL_GPU_SAMPLECOUNT_1 ? gpu_.texture(rw, rh, kSceneDistFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, 1, samples_) : nullptr;
+    sceneColor_ = gpu_.texture(rw, rh, kHdrFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    sceneDist_ = gpu_.texture(rw, rh, kSceneDistFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    v3_.setScene(gpu_, sceneColor_, sceneDist_, rw, rh);
+    depth_ = gpu_.texture(rw, rh, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, 1, samples_);
     targetW_ = w;
     targetH_ = h;
+    renderW_ = rw;
+    renderH_ = rh;
 }
 
 void App::applyParams(const Params& np) {
@@ -3319,6 +3389,8 @@ void App::render() {
         for (size_t i = 0; i < ramps_.size(); ++i) refs.push_back({(1ull << 61) | i, &ramps_[i]});
         for (size_t i = 0; i < links_.size(); ++i) refs.push_back({(1ull << 60) | i, &links_[i].road});
         v3_.viewPixelsH = viewH_;
+        taa_.jitter(renderW_, renderH_, v3_.jitter);
+        v3_.temporal = taa_.p.on;
         v3_.update(T_, *workers_, frame_, viewW_ / viewH_, refs, intersections_);
         return;
     }
@@ -3788,6 +3860,17 @@ void App::drawUi() {
         v3_.grass.ui();
         v3_.flowers.ui();
         v3_.trees.ui();
+        v3_.sky.ui();
+        v3_.shadows.ui();
+        v3_.water.ui();
+        v3_.rays.ui();
+        v3_.ssao.ui();
+        v3_.windLines.ui();
+        post_.ui();
+        if (ImGui::CollapsingHeader("Anti-aliasing")) {
+            ImGui::Text("MSAA: %dx (--msaa or --aa at launch)", (int)(samples_ == SDL_GPU_SAMPLECOUNT_4 ? 4 : samples_ == SDL_GPU_SAMPLECOUNT_2 ? 2 : 1));
+            taa_.ui();
+        }
         ImGui::End();
         return;
     }
@@ -3977,9 +4060,13 @@ void App::run() {
         if (showUi_) drawUi();
         if (autoApply_ && !(edit_ == P_) && !ImGui::IsAnyItemActive()) applyParams(edit_);
 
+        prof_.active = !opt_.shot.empty() && opt_.profile > 0 && prof_.started && prof_.k < opt_.profile;
+        const uint64_t cpu0 = SDL_GetTicksNS();
         const int issued = updateWorld();
+        const uint64_t cpu1 = SDL_GetTicksNS();
 
         render();
+        if (prof_.active) prof_.add("cpu: world update (roads, tiles)", (cpu1 - cpu0) / 1e6), prof_.add("cpu: 3D update (culling, planning)", (SDL_GetTicksNS() - cpu1) / 1e6);
         ImGui::Render();
         ImDrawData* dd = ImGui::GetDrawData();
 
@@ -3999,8 +4086,16 @@ void App::run() {
             continue;
         }
         ensureTargets(tw, th);
+        if (prof_.active) {
+            prof_.t = SDL_GetTicksNS();
+            profMark(cmd, "(the GPU's work queued before the frame: none, or the line below is off)");
+            profMark(cmd, "(an empty submit and wait: each line's overhead)");
+            v3_.profMark = [this](SDL_GPUCommandBuffer*& c, const char* n) { profMark(c, n); };
+        } else
+            v3_.profMark = nullptr, v3_.profSplit = nullptr;
         painter_.upload();
         gpu_.flushUploads(cmd);
+        if (prof_.active) profMark(cmd, "uploads");
         if (view3d_) v3_.prepare(cmd);
         if (showUi_) Imgui_ImplSDLGPU3_PrepareDrawData(dd, cmd);
         {
@@ -4010,26 +4105,89 @@ void App::run() {
             ct.load_op = SDL_GPU_LOADOP_CLEAR;
             ct.store_op = msaa_ ? SDL_GPU_STOREOP_RESOLVE : SDL_GPU_STOREOP_STORE;
             ct.resolve_texture = msaa_ ? target : nullptr;
-            if (view3d_) {  // 3D scene with depth, then the UI on top in a second pass
-                ct.clear_color = {0.66f, 0.77f, 0.88f, 1.0f};
+            SDL_GPUTexture* scene3d = hdr_;  // (what the post passes read: TAA's result when on)
+            if (view3d_) {  // 3D scene with depth (linear light), exposed and tone-mapped into the target with the UI on top
+                SDL_GPUColorTargetInfo ct{};
+                ct.texture = hdrMsaa_ ? hdrMsaa_ : hdr_;
+                ct.clear_color = {0.40f, 0.56f, 0.75f, 1.0f};
+                ct.load_op = SDL_GPU_LOADOP_CLEAR;
                 ct.store_op = SDL_GPU_STOREOP_STORE;
-                ct.resolve_texture = nullptr;
-                if (!msaa_) ct.texture = target;
                 SDL_GPUDepthStencilTargetInfo dt{};
                 dt.texture = depth_;
                 dt.clear_depth = 0.0f;  // reversed-Z
                 dt.load_op = SDL_GPU_LOADOP_CLEAR;
-                dt.store_op = SDL_GPU_STOREOP_DONT_CARE;
+                dt.store_op = SDL_GPU_STOREOP_STORE;  // (the see-through pass tests against it)
                 dt.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
                 dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
-                SDL_GPURenderPass* p3 = SDL_BeginGPURenderPass(cmd, &ct, 1, &dt);
-                v3_.render(cmd, p3);
+                // The opaque pass: colour and distance, both resolved at its end
+                // (without MSAA drawn straight into the copies; the colour then
+                // copied into the target).
+                SDL_GPUColorTargetInfo cts[2] = {ct, {}};
+                cts[1].texture = distMsaa_ ? distMsaa_ : sceneDist_;
+                cts[1].clear_color = {65000.0f, 0, 0, 0};
+                cts[1].load_op = SDL_GPU_LOADOP_CLEAR;
+                if (hdrMsaa_) {
+                    cts[0].store_op = SDL_GPU_STOREOP_RESOLVE_AND_STORE, cts[0].resolve_texture = sceneColor_;
+                    cts[1].store_op = prof_.active ? SDL_GPU_STOREOP_RESOLVE_AND_STORE : SDL_GPU_STOREOP_RESOLVE, cts[1].resolve_texture = sceneDist_;
+                } else {
+                    cts[0].texture = sceneColor_;
+                    cts[1].store_op = SDL_GPU_STOREOP_STORE;
+                }
+                SDL_GPURenderPass* p3 = SDL_BeginGPURenderPass(cmd, cts, 2, &dt);
+                if (prof_.active)  // (the opaque pass ended there and begun again: what it holds kept)
+                    v3_.profSplit = [&](SDL_GPUCommandBuffer*& c, const char* n) {
+                        SDL_EndGPURenderPass(p3);
+                        profMark(c, n);
+                        SDL_GPUColorTargetInfo again[2] = {cts[0], cts[1]};
+                        again[0].load_op = again[1].load_op = SDL_GPU_LOADOP_LOAD;
+                        SDL_GPUDepthStencilTargetInfo d2 = dt;
+                        d2.load_op = SDL_GPU_LOADOP_LOAD;
+                        p3 = SDL_BeginGPURenderPass(c, again, 2, &d2);
+                        return p3;
+                    };
+                v3_.render(cmd, p3, [&] {
+                    SDL_EndGPURenderPass(p3);
+                    if (prof_.active) profMark(cmd, "opaque: sky, clouds over (and the resolve)");
+                    // (The opaque colour into the scene's target, to draw on: with the ambient occlusion, or plainly.)
+                    const bool ao = !hdrMsaa_ && v3_.renderAo(cmd, hdr_, renderW_, renderH_, taa_.p.on);
+                    if (ao && prof_.active) profMark(cmd, "ambient occlusion (and the copy)");
+                    if (!hdrMsaa_ && !ao) {
+                        SDL_GPUBlitInfo bi{};
+                        bi.source.texture = sceneColor_, bi.source.w = renderW_, bi.source.h = renderH_;
+                        bi.destination.texture = hdr_, bi.destination.w = renderW_, bi.destination.h = renderH_;
+                        bi.load_op = SDL_GPU_LOADOP_DONT_CARE;
+                        bi.filter = SDL_GPU_FILTER_NEAREST;
+                        SDL_BlitGPUTexture(cmd, &bi);
+                    }
+                }, [&]() -> SDL_GPURenderPass* {
+                    SDL_GPUColorTargetInfo c2 = ct;
+                    c2.load_op = SDL_GPU_LOADOP_LOAD;
+                    if (hdrMsaa_) c2.store_op = SDL_GPU_STOREOP_RESOLVE, c2.resolve_texture = hdr_;
+                    SDL_GPUDepthStencilTargetInfo d2 = dt;
+                    d2.load_op = SDL_GPU_LOADOP_LOAD, d2.store_op = SDL_GPU_STOREOP_DONT_CARE;
+                    p3 = SDL_BeginGPURenderPass(cmd, &c2, 1, &d2);
+                    return p3;
+                });
                 SDL_EndGPURenderPass(p3);
-                ct.load_op = SDL_GPU_LOADOP_LOAD;
-                ct.store_op = msaa_ ? SDL_GPU_STOREOP_RESOLVE : SDL_GPU_STOREOP_STORE;
-                ct.resolve_texture = msaa_ ? target : nullptr;
+                v3_.profSplit = nullptr;
+                if (prof_.active) profMark(cmd, "water: surface, wires (see-through)");
+                {
+                    float disc[3];
+                    v3_.sky.sunDisc(disc);
+                    post_.setSun(v3_.viewProj(), v3_.sky.sun(), disc, tw, th);
+                }
+                v3_.renderRays(cmd, hdr_, renderW_, renderH_);
+                if (prof_.active) profMark(cmd, "light shafts");
+                {
+                    Taa::Frame tf{v3_.camF(), v3_.camR(), v3_.camU(), v3_.viewProjFlat(), v3_.cam.xy.x, v3_.cam.xy.y, v3_.cam.z, {v3_.jitter[0], v3_.jitter[1]}};
+                    scene3d = taa_.resolve(cmd, hdr_, sceneDist_, renderW_, renderH_, tw, th, tf);
+                }
+                if (prof_.active && taa_.p.on) profMark(cmd, "taa");
+                post_.expose(cmd, hdr_, !opt_.shot.empty());  // (the exposure, bloom and flare from the render-size scene: soft anyway)
+                if (prof_.active) profMark(cmd, "post: exposure, bloom, flare");
             }
             SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &ct, 1, nullptr);
+            if (view3d_) post_.tonemap(cmd, pass, scene3d);  // (covers the target: what it held doesn't matter)
             painter_.draw(cmd, pass);
             if (showUi_) ImGui_ImplSDLGPU3_RenderDrawData(dd, cmd, pass);
             SDL_EndGPURenderPass(pass);
@@ -4081,8 +4239,11 @@ void App::run() {
             // on alternate frames (so drift in the background work cancels
             // out), N frames each. A frame drawn takes the state set after
             // the one before.
-            const bool ground = opt_.benchWhat == "ground", treesB = opt_.benchWhat == "trees";
-            bool& on = ground ? v3_.groundTexture : treesB ? v3_.trees.p.on : v3_.grass.p.on;
+            const bool ground = opt_.benchWhat == "ground", treesB = opt_.benchWhat == "trees", cloudsB = opt_.benchWhat == "clouds";
+            const bool shadowsB = opt_.benchWhat == "shadows", reflB = opt_.benchWhat == "reflections", bloomB = opt_.benchWhat == "bloom",
+                       raysB = opt_.benchWhat == "rays";
+            bool& on = ground ? v3_.groundTexture : treesB ? v3_.trees.p.on : cloudsB ? v3_.sky.p.clouds : shadowsB ? v3_.shadows.p.on
+                     : reflB ? v3_.water.p.reflections : bloomB ? post_.p.effects : raysB ? v3_.rays.p.on : v3_.grass.p.on;
             SDL_SubmitGPUCommandBuffer(cmd);
             SDL_WaitForGPUIdle(gpu_.device());
             const uint64_t now = SDL_GetTicksNS();
@@ -4097,7 +4258,7 @@ void App::run() {
                 std::printf("bench: trees drawn %u models, %u four-plane, %u two-plane, %u billboards (%llu in the cells drawn)\n", n[0], n[1], n[2],
                             n[3], (unsigned long long)v3_.trees.candidates());
             }
-            if (!ground && !treesB && k == 2 * N - 2 && on) {  // (the last frame with grass: what it drew)
+            if (!ground && !treesB && !cloudsB && !shadowsB && !reflB && !bloomB && !raysB && k == 2 * N - 2 && on) {  // (the last frame with grass: what it drew)
                 uint32_t n[3];
                 v3_.grass.readCounts(n);
                 double tris = 0;
@@ -4108,12 +4269,45 @@ void App::run() {
             benchT0_ = now;
             on = k % 2 == 1;
             if (k == 2 * N) {
-                if (ground || treesB)
-                    std::printf("bench: %.2f ms a frame with %s, %.2f ms without\n", benchMs_[0] / N, ground ? "ground textures" : "trees", benchMs_[1] / N);
+                if (ground || treesB || cloudsB || shadowsB || reflB || bloomB || raysB)
+                    std::printf("bench: %.2f ms a frame with %s, %.2f ms without\n", benchMs_[0] / N,
+                                ground ? "ground textures" : treesB ? "trees" : cloudsB ? "clouds" : shadowsB ? "shadows" : reflB ? "screen-space reflections" : bloomB ? "bloom and lens flare" : "light shafts",
+                                benchMs_[1] / N);
                 else
                     std::printf("bench: %.2f ms a frame with grass (%d chunks, %llu candidates), %.2f ms without\n", benchMs_[0] / N, benchChunks_,
                                 (unsigned long long)benchCand_, benchMs_[1] / N);
                 on = true;
+            }
+            continue;
+        }
+        if (!opt_.shot.empty() && idle && opt_.profile > 0 && prof_.k < opt_.profile) {
+            if (prof_.active) {
+                profMark(cmd, "post: tone map, UI", false);
+                ++prof_.k;
+            } else
+                SDL_SubmitGPUCommandBuffer(cmd);
+            prof_.started = true;
+            if (prof_.k == opt_.profile) {
+                std::printf("profile: %d frames at %ux%u, each pass waited for (ms a frame)\n", opt_.profile, tw, th);
+                // (each line less the overhead of its submit and wait; the opaque pass's lines less that of ending and beginning it again)
+                auto avg = [&](const char* n) {
+                    for (size_t i = 0; i < prof_.names.size(); ++i)
+                        if (prof_.names[i] == n) return prof_.ms[i] / std::max(1, prof_.n[i]);
+                    return 0.0;
+                };
+                const double over = avg("(an empty submit and wait: each line's overhead)");
+                const double split = avg("(opaque: an empty split: each opaque line's overhead)") - over;
+                double gpu = 0, cpu = 0;
+                for (size_t i = 0; i < prof_.names.size(); ++i) {
+                    const std::string& n = prof_.names[i];
+                    const double m = prof_.ms[i] / std::max(1, prof_.n[i]);
+                    const bool isCpu = n.rfind("cpu:", 0) == 0, meta = n[0] == '(', opaque = n.rfind("opaque:", 0) == 0;
+                    const double net = isCpu || meta ? m : std::max(0.0, m - over - (opaque ? split : 0.0));
+                    std::printf("profile: %7.2f  %s%s  [%d]\n", net, n.c_str(), meta ? " (raw)" : "", prof_.n[i]);
+                    if (isCpu) cpu += net;
+                    else if (!meta) gpu += net;
+                }
+                std::printf("profile: %7.2f  GPU, all passes\nprofile: %7.2f  CPU (what's measured)\n", gpu, cpu);
             }
             continue;
         }
@@ -4203,6 +4397,12 @@ void App::run() {
                 }
             }
             bool ok = saveBMP(opt_.shot, fw, fh, px);
+            // (Debugging: the frame right after it too, into RG_SHOT_NEXT: what changes from one frame to the next.)
+            if (const char* nx = std::getenv("RG_SHOT_NEXT"); nx && opt_.shot != nx) {
+                std::printf("saved %s; the next frame into %s\n", opt_.shot.c_str(), nx);
+                opt_.shot = nx;
+                continue;
+            }
             if (opt_.view3d)
                 std::printf("3d triangles: terrain %lld, roads %lld, bridges %lld\n", (long long)v3_.terrainTriangles(),
                             (long long)v3_.roadTriangles(), (long long)v3_.bridgeTriangles());
@@ -4758,10 +4958,26 @@ int main(int argc, char** argv) {
         else if (a == "--overlay") { for (double& v : opt.overlay) v = std::atof(next()); }
         else if (a == "--cam") { opt.view3d = opt.hasCam = true; for (double& v : opt.cam) v = std::atof(next()); }
         else if (a == "--bench") opt.bench = std::atoi(next());
+        else if (a == "--profile") opt.profile = std::atoi(next());
         else if (a == "--bench-what") opt.benchWhat = next();
         else if (a == "--grass") opt.grass = next();
         else if (a == "--flowers") opt.flowers = next();
         else if (a == "--trees") opt.trees = next();
+        else if (a == "--sky") opt.sky = next();
+        else if (a == "--shadows") opt.shadows = next();
+        else if (a == "--water") opt.water = next();
+        else if (a == "--post") opt.post = next();
+        else if (a == "--rays") opt.rays = next();
+        else if (a == "--ssao") opt.ssao = next();
+        else if (a == "--wind-lines") opt.windLines = next();
+        else if (a == "--msaa") opt.msaa = std::atoi(next());
+        else if (a == "--taa") opt.taa = next();
+        else if (a == "--aa") {
+            const std::string m = next();
+            if (m == "taa") opt.msaa = 1, opt.taa = "on=1";
+            else if (m == "msaa") opt.msaa = 4, opt.taa = "on=0";
+            else std::fprintf(stderr, "--aa: taa or msaa\n");
+        }
         else if (a == "--pan") { opt.pan = std::atoi(next()); opt.panSpeed = std::atof(next()); if (opt.shot.empty()) opt.shot = "-"; }
         else if (a == "--probe") { opt.probe = true; opt.probeAt.x = std::atof(next()); opt.probeAt.y = std::atof(next()); }
         else {

@@ -7,7 +7,7 @@ layout(set = 0, binding = 0) uniform sampler2DArray uHeights;  // (height, fores
 layout(set = 0, binding = 1) uniform sampler2DArray uCover;    // the woods' cover for trees (0..1), the same samples
 layout(set = 1, binding = 0) uniform Frame {
     mat4 uViewProj;
-    vec4 uCam;     // 0, 0, camera z, sea level
+    vec4 uCam;     // curvature (1 / 2R, scaled), 0, camera z, sea level
     vec4 uDetail;  // camera xy mod 4096 m, -, -
     vec4 uCanopy;  // canopy shell: rises from, full by (m), height (m; 0: none), least woods cover
 };
@@ -24,7 +24,8 @@ layout(location = 4) out float vWater;  // the water surface here (the sea, a la
 layout(location = 5) out vec2 vWorld;   // world position modulo 4096 m (for the ground textures: their repeat divides it)
 layout(location = 6) out vec2 vCanopy;  // the canopy: its woods' cover, how far it has risen (0..1, by distance)
 layout(location = 7) out vec3 vNodeUV;  // position across this node (0..1), its tile's layer (the fine cover, the slopes)
-layout(location = 8) out float vMorph;  // how far into its morph (0..1)
+layout(location = 8) out float vMorph;
+layout(location = 9) out float vBank;   // how high over the water nearby (m; the bank's grass edge)  // how far into its morph (0..1)
 
 const float TN = 32.0;  // height samples (cells) per node side
 
@@ -50,6 +51,8 @@ vec3 normalAt(vec2 t, int stride, float spt) {
                           S(t - vec2(0, e), stride).r - S(t + vec2(0, e), stride).r, 2.0 * e * spt));
 }
 
+// The Earth's curvature: the ground falls away from the camera by d^2 / 2R (126 m at 40 km), times the Sky's curvature setting.
+#define kCurve (uCam.x)
 void main() {
     float N = uGrid.x;               // mesh cells per node side
     vec2 g = aGrid + uMorph.zw;      // mesh point
@@ -68,6 +71,7 @@ void main() {
     vec3 n = normalize(mix(normalAt(t, 1, spt), normalAt(gc * (TN / N), 2, spt), m));
     vForest = max(mix(s0.g, s1.g, m), 0.0);  // (negative: no water here, see water.frag)
     vWater = mix(s0.a, s1.a, m);
+    vBank = mix(s0.b < -0.5 ? -s0.b - 1.0 : s0.r - s0.a, s1.b < -0.5 ? -s1.b - 1.0 : s1.r - s1.a, m);  // (see the tile build)
     vec2 rel = uNode.xy + gm * sp;
     // The canopy: past where the trees thin out, the woods rise into a shell
     // as tall as the trees (their own tops sink into it as they go).
@@ -85,7 +89,7 @@ void main() {
     vMorph = m;
     vNormal = n;
     vHeight = hm;
-    vRel = vec3(rel, hm - uCam.z);
+    vRel = vec3(rel, hm - uCam.z - dot(rel, rel) * kCurve);
     vWorld = uDetail.xy + rel;  // (lake and sea beds too: the water is its own pass)
     gl_Position = uViewProj * vec4(vRel, 1.0);
 }

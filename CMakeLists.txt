@@ -76,6 +76,14 @@ add_executable(roadgen
   src/signs.cpp
   src/scatter.cpp
   src/trees.cpp
+  src/sky.cpp
+  src/shadows.cpp
+  src/water.cpp
+  src/post.cpp
+  src/rays.cpp
+  src/ssao.cpp
+  src/windlines.cpp
+  src/taa.cpp
   src/bridges.cpp
   src/earthworks.cpp
   src/gores.cpp
