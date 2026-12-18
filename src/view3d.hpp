@@ -103,9 +103,9 @@ public:
     // The grass ground texture (assets/textures/grass) on grassy ground.
     bool groundTexture = true;
     float groundTile = 4.0f;        // m a repeat (kept a divisor of 4096: no seam where the camera's offset wraps)
-    float groundScaleFrom = 16.0f;  // the repeat grows from this distance (m) ...
-    float groundScaleRate = 0.85f;  // ... doubling per this many doublings of distance (1: the same texels a pixel at any distance)
-    float groundNormal = 1.0f;      // normal map strength
+    float groundScaleFrom = 10.0f;  // the repeat grows from this distance (m) ...
+    float groundScaleRate = 1.0f;   // ... doubling per this many doublings of distance (1: the same texels a pixel at any distance)
+    float groundNormal = 2.5f;      // normal map strength
     bool wireframe = false;        // everything (terrain, water, roads, bridges) as wireframe (F)
     bool drawWater = true;         // the water pass (off: the lake and sea beds show; for timing it)
     double roadDistance = 12000;  // road meshes (m)

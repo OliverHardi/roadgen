@@ -66,7 +66,7 @@ struct ScatterParams {
     // there and toward the ground texture's mean colour; dry patches toward
     // the dry colour; varied per tuft; then saturation and brightness; a
     // gradient from the root's colour to the tip's (multipliers).
-    float baseColor[3] = {0.444118f, 0.55f, 0.25f};
+    float baseColor[3] = {0.667f, 0.706f, 0.516f};
     float terrainMatch = 0.0f;   // toward the terrain palette's colour (0..1)
     float textureMatch = 0.0f;   // toward the grass ground texture's mean colour (0..1)
     float dryColor[3] = {0.60f, 0.56f, 0.33f};
@@ -76,9 +76,9 @@ struct ScatterParams {
     float hueVariation = 0.25f;   // hue variation per tuft (yellower / bluer)
     float saturation = 0.9f;
     float brightness = 0.88f;
-    float rootColor[3] = {0.983997f, 1.0f, 0.455882f};  // colour multiplier at the root ...
-    float tipColor[3] = {1.0f, 1.0f, 1.0f};
-    float colorMul[3] = {0.586235f, 0.818627f, 0.100322f};      // overall colour multiplier (last), tufts and ground texture alike   // ... and at the tip
+    float rootColor[3] = {0.983f, 1.0f, 0.431f};  // colour multiplier at the root ...
+    float tipColor[3] = {1.0f, 1.0f, 1.0f};                  // ... and at the tip
+    float colorMul[3] = {0.434f, 0.475f, 0.317f};      // overall colour multiplier (last), tufts and ground texture alike
     float skyNormals = 0.7f;       // normals toward the sky (a soft surface) vs the mesh's own
     float rootShade = 0.34f;     // darker toward the root (shade, on top of the root colour)
     float translucency = 1.04f;   // light through the blades against the sun

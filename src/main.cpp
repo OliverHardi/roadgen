@@ -3855,7 +3855,7 @@ void App::drawUi() {
             ImGui::Text("%.2f m", v3_.groundTile);
             ImGui::SliderFloat("repeat grows from (m)", &v3_.groundScaleFrom, 1.0f, 500.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
             ImGui::SliderFloat("repeat growth rate", &v3_.groundScaleRate, 0.0f, 1.0f, "%.2f");
-            ImGui::SliderFloat("normal map strength", &v3_.groundNormal, 0.0f, 2.0f, "%.2f");
+            ImGui::SliderFloat("normal map strength", &v3_.groundNormal, 0.0f, 8.0f, "%.2f");
         }
         v3_.grass.ui();
         v3_.flowers.ui();
