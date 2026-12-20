@@ -84,6 +84,7 @@ add_executable(roadgen
   src/ssao.cpp
   src/headlights.cpp
   src/signals.cpp
+  src/lanegraph.cpp
   src/windlines.cpp
   src/taa.cpp
   src/bridges.cpp

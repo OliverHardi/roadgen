@@ -129,6 +129,7 @@ struct Options {
     std::string ssao;         // ambient occlusion (--ssao radius=1.5,strength=1)
     std::string headlights;   // the headlights (--headlights intensity=45,range=400)
     std::string signals;      // the traffic signals (--signals intensity=30,time=12)
+    bool lanes = false;       // draw the lane graph (--lanes)
     std::string windLines;    // wind lines (--wind-lines count=40,testSpeed=30)
     int msaa = 1;             // samples a pixel (1, 2 or 4; TAA by default)
     std::string taa;          // temporal anti-aliasing (--taa on=1,history=0.9; --aa taa: on, one sample)
@@ -422,6 +423,7 @@ bool App::init(const Options& opt) {
     if (!opt_.ssao.empty()) v3_.ssao.set(opt_.ssao);
     if (!opt_.headlights.empty()) v3_.headlights.set(opt_.headlights);
     if (!opt_.signals.empty()) setSignals(v3_.signals, opt_.signals);
+    if (opt_.lanes) v3_.showLanes = true;
     if (!opt_.windLines.empty()) v3_.windLines.set(opt_.windLines);
     if (!opt_.grass.empty()) v3_.grass.set(opt_.grass);
     if (!opt_.flowers.empty()) v3_.flowers.set(opt_.flowers);
@@ -1790,7 +1792,10 @@ void App::buildDiamond(int pid) {
         return;
     }
     for (auto& [pos, in] : terms) {
-        intersections_.push_back(buildIntersection(P_, pos, X.profile.z(0), fam, ctl, 18.0f, 6.5f, in));
+        // (a ring only for a roundabout: on any other junction the pad would
+        // still raise a roundabout's island in its middle)
+        const bool ring = fam == kIxRoundabout;
+        intersections_.push_back(buildIntersection(P_, pos, X.profile.z(0), fam, ctl, ring ? 18.0f : 0.0f, ring ? 6.5f : 0.0f, in));
         intersections_.back().z = in[0].road->profile.z(in[0].station);
         ++ixCount_[fam];
     }
@@ -4984,6 +4989,7 @@ int main(int argc, char** argv) {
         else if (a == "--ssao") opt.ssao = next();
         else if (a == "--headlights") opt.headlights = next();
         else if (a == "--signals") opt.signals = next();
+        else if (a == "--lanes") opt.lanes = true;
         else if (a == "--wind-lines") opt.windLines = next();
         else if (a == "--msaa") opt.msaa = std::atoi(next());
         else if (a == "--taa") opt.taa = next();

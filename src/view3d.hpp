@@ -16,6 +16,7 @@
 // Everything is drawn camera-relative (positions as offsets from the camera,
 // computed in double), with reversed-Z and an infinite far plane.
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -39,6 +40,7 @@
 #include "poles.hpp"
 #include "signs.hpp"
 #include "signals.hpp"
+#include "lanegraph.hpp"
 #include "router.hpp"
 #include "workers.hpp"
 
@@ -92,6 +94,11 @@ public:
     Rays rays;        // light shafts (rays.hpp)
     Ssao ssao;        // ambient occlusion (ssao.hpp)
     SignalParams signals;   // the junctions' traffic signals: their timing and lit lenses (signals.hpp)
+    // The lane graph (lanegraph.hpp), drawn for checking: lanes blue, junction
+    // paths yellow, roundabouts orange, splits and merges magenta, loose ends
+    // red posts (--lanes, RG_LANES; RG_LANES also prints its checks).
+    bool showLanes = std::getenv("RG_LANES") != nullptr;
+    const LaneGraph& laneGraph() const { return lanes_; }
     Headlights headlights;  // the car's (for now the camera's) headlights, shadowed while the sun's aren't (headlights.hpp)
     WindLines windLines;  // streaks in the air: the wind, and speed (windlines.hpp)
     // The light shafts onto the scene (after the see-through pass; hdr is w x h).
@@ -290,6 +297,11 @@ private:
     std::unordered_map<const Road*, SigCache> sigs_;
     uint64_t roadSig(const Road& r);
     std::vector<const Mesh*> drawList_, wireList_, signList_;
+    LaneGraph lanes_;
+    uint64_t lanesSig_ = 0, lanesBuilt_ = 0;
+    V2 lanesAt_{1e30, 1e30};
+    Mesh lanesMesh_;
+    void buildLanesMesh();
     // The junction legs by road (for its signs); rebuilt when the junctions change.
     std::unordered_map<EdgeKey, std::vector<SignLeg>, EdgeKeyHash> signLegs_;
     uint64_t signLegsSig_ = 0;

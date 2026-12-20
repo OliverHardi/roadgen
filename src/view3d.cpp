@@ -1761,6 +1761,7 @@ void View3D::shutdown() {
     if (terrainWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, terrainWirePipe_);
     if (roadPipe_) SDL_ReleaseGPUGraphicsPipeline(d, roadPipe_);
     if (lampPipe_) SDL_ReleaseGPUGraphicsPipeline(d, lampPipe_);
+    if (lanesMesh_.vb) gpu_->releaseBuffer(lanesMesh_.vb), lanesMesh_.vb = nullptr;
     if (roadWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, roadWirePipe_);
     if (waterPipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterPipe_);
     if (waterWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterWirePipe_);
@@ -1888,6 +1889,67 @@ bool View3D::selectNode(int level, int64_t x, int64_t y, const double planes[6][
         if (!selectNode(level - 1, 2 * x + (q & 1), 2 * y + (q >> 1), planes))
             nodes_.push_back({{level, x, y}, t->layer, x * S, y * S, S, level, q, t->wet});
     return true;
+}
+
+// The lane graph's mesh within 2.5 km of the camera: a ribbon along each
+// lane (a little over the road) with arrows every 12 m in the direction of
+// travel, splits and merges joined across, loose ends as posts (red: not
+// where a road ends).
+void View3D::buildLanesMesh() {
+    std::vector<uint8_t> data;
+    Builder B{data, cam.xy.x, cam.xy.y};
+    constexpr double R = 2500.0;
+    auto near = [&](const LP3& p) { return std::abs(p.x - cam.xy.x) < R && std::abs(p.y - cam.xy.y) < R; };
+    const uint32_t cols[5] = {col(40, 120, 255), col(255, 210, 40), col(255, 130, 20), col(255, 170, 60), col(255, 170, 60)};
+    auto at = [](const LanePath& L, double d) {
+        size_t k = (size_t)(std::upper_bound(L.s.begin(), L.s.end(), (float)d) - L.s.begin());
+        k = std::clamp<size_t>(k, 1, L.pts.size() - 1);
+        const double t = std::clamp((d - L.s[k - 1]) / std::max(1e-6f, L.s[k] - L.s[k - 1]), 0.0, 1.0);
+        const LP3 &a = L.pts[k - 1], &b = L.pts[k];
+        return LP3{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
+    };
+    auto ribbon = [&](const LP3& a, const LP3& b, double w, double dz, uint32_t c) {
+        const V2 d = normalize(V2{b.x - a.x, b.y - a.y}), n = V2{-d.y, d.x} * (0.5 * w);
+        B.quad({a.x - n.x, a.y - n.y, a.z + dz}, {b.x - n.x, b.y - n.y, b.z + dz}, {b.x + n.x, b.y + n.y, b.z + dz}, {a.x + n.x, a.y + n.y, a.z + dz}, c);
+    };
+    for (const LanePath& L : lanes_.lanes) {
+        if (L.pts.size() < 2) continue;
+        const double dz = L.type == kLaneRoad ? 0.1 : 0.35;
+        const uint32_t c = cols[L.type];
+        for (size_t k = 0; k + 1 < L.pts.size(); ++k)
+            if (near(L.pts[k])) ribbon(L.pts[k], L.pts[k + 1], 0.3, dz, c);
+        for (double d = 6.0; d < L.length(); d += 12.0) {
+            const LP3 p = at(L, d), q = at(L, std::min(L.length(), d + 0.5));
+            if (!near(p)) continue;
+            const V2 h = normalize(V2{q.x - p.x, q.y - p.y}), n{-h.y, h.x};
+            B.tri({p.x + h.x * 1.2, p.y + h.y * 1.2, p.z + dz + 0.01}, {p.x - h.x * 0.6 + n.x * 0.6, p.y - h.y * 0.6 + n.y * 0.6, p.z + dz + 0.01},
+                  {p.x - h.x * 0.6 - n.x * 0.6, p.y - h.y * 0.6 - n.y * 0.6, p.z + dz + 0.01}, shade(c, 0.7));
+        }
+        for (const LaneLink& k : L.out) {
+            if (k.type == kLinkNext) continue;
+            const LP3 a = at(L, k.at), b = at(lanes_.lanes[k.to], k.toAt);
+            if (near(a)) ribbon(a, b, 0.25, 0.14, col(230, 60, 230));
+        }
+    }
+    for (const auto& l : lanes_.loose) {
+        if (!near(l.p)) continue;
+        const double h = l.roadEnd ? 1.0 : 3.0, r = 0.2;
+        const uint32_t c = l.roadEnd ? col(120, 30, 30) : col(255, 30, 30);
+        const V2 cs[4] = {{-r, -r}, {r, -r}, {r, r}, {-r, r}};
+        for (int e = 0; e < 4; ++e) {
+            const V2 a = cs[e], b = cs[(e + 1) % 4];
+            B.quad({l.p.x + a.x, l.p.y + a.y, l.p.z}, {l.p.x + b.x, l.p.y + b.y, l.p.z}, {l.p.x + b.x, l.p.y + b.y, l.p.z + h},
+                   {l.p.x + a.x, l.p.y + a.y, l.p.z + h}, c);
+        }
+    }
+    if (lanesMesh_.vb) gpu_->releaseBuffer(lanesMesh_.vb), lanesMesh_.vb = nullptr;
+    lanesMesh_.count = (uint32_t)(data.size() / 16);
+    if (!lanesMesh_.count) return;
+    lanesMesh_.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
+    gpu_->uploadBuffer(lanesMesh_.vb, data.data(), (uint32_t)data.size());
+    lanesMesh_.ox = B.ox, lanesMesh_.oy = B.oy;
+    lanesMesh_.bounds = Box{{cam.xy.x - R, cam.xy.y - R}, {cam.xy.x + R, cam.xy.y + R}};
+    lanesMesh_.zmin = -1000, lanesMesh_.zmax = 9000;
 }
 
 void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double aspect, const std::vector<RoadRef>& roads,
@@ -2229,6 +2291,26 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
         const uint64_t h = hashCombine(goresSig_, signLegsSig_ ^ (uint64_t)roads.size() * 0x9E37);
         if (h != exitsSig_) exitsSig_ = h, exits_ = freewayExits(roads, intersections);
     }
+    // The lane graph, for checking (rebuilt when the roads or junctions
+    // change, at most every 30 frames), and its mesh round the camera.
+    if (showLanes) {
+        uint64_t h = hashCombine(goresSig_, roads.size());
+        for (const RoadRef& rr : roads) h = hashCombine(h, rr.key * 2 + (rr.road->finalized ? 1 : 0));
+        for (const Intersection& ix : intersections)
+            h = hashCombine(h, (uint64_t)std::llround(ix.pos.x * 10) ^ ((uint64_t)std::llround(ix.pos.y * 10) << 20) ^ ix.legs.size());
+        if (h != lanesSig_ && frame_ >= lanesBuilt_ + 30) {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<const Road*> rs;
+            for (const RoadRef& rr : roads) rs.push_back(rr.road);
+            lanes_ = buildLaneGraph(rs, intersections);
+            lanesSig_ = h, lanesBuilt_ = frame_, lanesAt_ = {1e30, 1e30};
+            if (std::getenv("RG_LANES")) {
+                std::printf("lanes: built in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                reportLaneGraph(lanes_);
+            }
+        }
+        if (dist(cam.xy, lanesAt_) > 800.0) buildLanesMesh(), lanesAt_ = cam.xy;
+    }
     static const std::vector<SignLeg> noLegs;
     static const std::vector<ExitSign> noExits;
     for (const RoadRef& rr : roads) {
@@ -2539,6 +2621,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
         if (off) stampsDirty_ = false;
         else replanSites();
     }
+    if (showLanes && lanesMesh_.vb) drawList_.push_back(&lanesMesh_);
     // --- select terrain nodes (and note the tiles still missing)
     nodes_.clear();
     want_.clear();

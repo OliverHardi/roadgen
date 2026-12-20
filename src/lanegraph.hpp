@@ -1,0 +1,76 @@
+#pragma once
+// The lane graph: every lane traffic can drive, as a path along its centre
+// in the direction of travel, and how the lanes join.
+//
+// Road lanes come from each road's cross-section over its drawn stretches
+// (off the junction surfaces): every lane with traffic (through, turn bay,
+// added lane) is a path wherever it's at least half its width there, so a
+// lane that opens or closes along the road is a path of its own. Right-hand
+// traffic: side 0 runs toward +s, side 1 toward -s.
+//
+// Junctions join the lanes arriving at a leg's mouth to the lanes leaving
+// the other legs' mouths by turn paths (cubic curves tangent to both):
+// straight on lane for lane (from the inside out), left turns from the
+// innermost lane into the innermost, right turns from the outermost into
+// the outermost; no U-turns. A turn carries how it is controlled: a signal
+// group (signals.hpp), a stop or give-way line on its leg, or nothing.
+// Roundabouts: one ring lane, counter-clockwise, in arcs between the legs'
+// entries and exits, entry paths (giving way) and exit paths.
+//
+// Where lanes meet along the road (a ramp parting from or joining a
+// carriageway at its gore, a turn bay or added lane opening or closing),
+// a lane end with nothing after it merges into the nearest lane heading the
+// same way, and a lane start with nothing before it splits off the nearest
+// one: links at a point along that lane, not only at its end.
+#include <cstdint>
+#include <vector>
+
+#include "intersections.hpp"
+#include "router.hpp"
+
+namespace rg {
+
+struct LP3 { double x, y, z; };
+
+enum LaneType : uint8_t { kLaneRoad, kLaneTurn, kLaneRing, kLaneEntry, kLaneExit };
+enum LaneWait : uint8_t { kWaitNone, kWaitYield, kWaitStop, kWaitSignal };
+enum LinkType : uint8_t { kLinkNext, kLinkSplit, kLinkMerge };
+
+struct LaneLink {
+    int to = -1;
+    float at = 0;    // where along this lane (m from its start) it leaves
+    float toAt = 0;  // where along `to` it arrives
+    uint8_t type = kLinkNext;
+};
+
+struct LanePath {
+    std::vector<LP3> pts;   // centre line, in the direction of travel
+    std::vector<float> s;   // distance along it at each point
+    uint8_t type = kLaneRoad;
+    EdgeKey road;           // a road lane's road
+    int side = 0, index = 0;  // ... its side and lane (CrossSection::side[side][index])
+    bool bay = false;       // ... a turn bay (turns only, not straight on)
+    int ix = -1;            // a junction path's junction (index into the list given)
+    uint8_t wait = kWaitNone;  // a junction path: what it waits for before entering
+    int8_t group = -1;      // ... the signal group, for kWaitSignal
+    float speed = 13.9f;    // m/s
+    std::vector<LaneLink> out;
+    int in = 0;             // links arriving
+    double length() const { return s.empty() ? 0.0 : s.back(); }
+};
+
+struct LaneGraph {
+    std::vector<LanePath> lanes;
+    // Checks (filled by buildLaneGraph).
+    struct Loose { LP3 p; int lane; bool start; bool roadEnd; };  // roadEnd: where its road ends (a dead end on purpose)
+    std::vector<Loose> loose;
+    int offPavement = 0;  // junction paths leaving their junction's pavement
+    std::vector<int> offAt;  // ... which
+    int sharp = 0;        // junction paths tighter than 4 m radius
+};
+
+LaneGraph buildLaneGraph(const std::vector<const Road*>& roads, const std::vector<Intersection>& ixs);
+// Statistics and problems found (RG_LANES).
+void reportLaneGraph(const LaneGraph& g);
+
+}  // namespace rg
