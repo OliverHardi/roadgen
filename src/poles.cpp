@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "network.hpp"
+#include "trees.hpp"
 #include "surface.hpp"
 
 namespace rg {
@@ -517,6 +518,182 @@ void buildWires(const std::vector<PoleLine>& lines, std::vector<uint8_t>& out, d
                     vtx(t0, -1), vtx(t0, 1), vtx(t1, 1);
                     vtx(t0, -1), vtx(t1, 1), vtx(t1, -1);
                 }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- fences
+
+bool fenceRoad(const Road& r) {
+    if (r.isRamp || r.roadClass == kFreeway || r.pts.size() < 2) return false;
+    return frac(mix64(EdgeKeyHash{}(r.key) ^ 0xFE7CE5ull), 0) < 0.6;
+}
+
+std::vector<FenceRun> planFences(const Road& r, const Stamp& st, const Terrain& T, const Earthworks& ew, const Claims& claims,
+                                 const std::vector<NearRoad>& near) {
+    std::vector<FenceRun> out;
+    if (!fenceRoad(r) || st.pts.empty()) return out;
+    const uint64_t h = mix64(EdgeKeyHash{}(r.key) ^ 0x5E7CE5ull);
+    size_t i0, i1;
+    drawRange(r, i0, i1);
+    const double ownHw = 0.5 * r.nominalWidth;
+    auto sample = [&](double s) { return std::min(r.pts.size() - 1, (size_t)std::max(0.0, std::floor(s / r.step + 0.5))); };
+    auto stPt = [&](size_t i) -> const StampPt* { return i >= i0 && i - i0 < st.pts.size() ? &st.pts[i - i0] : nullptr; };
+    constexpr double kSpacing = 2.8;
+    uint64_t n = 0;
+    auto rnd = [&] { return frac(mix64(h + 0x9E37ull * ++n), 8); };
+
+    // One field on side sg along s0..s1, D deep (false: it doesn't fit).
+    auto field = [&](int sg, double s0, double s1, double D) {
+        double ditch = 0;
+        for (size_t i = sample(s0); i <= sample(s1); ++i) {
+            const StampPt* p = stPt(i);
+            if (!p || r.kind[i] != kGround || p->wall > 0 || p->abut || p->diff > 2.5f) return false;
+            if (std::abs(r.curvature[i]) * (D + 30.0) > 0.3) return false;
+            ditch = std::max(ditch, (double)p->ditch);
+        }
+        const double off = ditch > 0.05 ? ditchWidth(ditch) + 1.2 : kVergeWidth + 3.0;  // past the ditch's backslope
+        auto edgeAt = [&](double s) { return sg > 0 ? r.xs.pavedEdge(1, s) : -r.xs.pavedEdge(0, s); };
+        // The corners first (which rule most fields out), then the loop.
+        const Sta qa = staAt(r, s0), qb = staAt(r, s1);
+        const V2 oA = qa.n * (double)sg, oB = qb.n * (double)sg;
+        const V2 A = qa.p + qa.n * (edgeAt(s0) + sg * off), B = qb.p + qb.n * (edgeAt(s1) + sg * off), A2 = A + oA * D, B2 = B + oB * D;
+        // Every post: dry, open, clear of roads, on gentle ground. (The roads
+        // near the field, and this one's other stretches there, are picked
+        // out once; the woods, which vary slowly, are looked at every third
+        // post, the water every sixth.)
+        Box fb;
+        for (V2 p : {A, B, A2, B2}) fb.add(p);
+        std::vector<NearRoad> nr;  // (each clipped to its stretches near the field)
+        for (const NearRoad& o : near) {
+            const Box cb = fb.expanded(o.hw + kBridgeRoom + 40.0);
+            if (!o.box.overlaps(cb)) continue;
+            NearRoad cur{{}, o.hw, {}, {}};
+            for (size_t q = 0; q + 1 < o.pts.size(); ++q) {
+                Box sb;
+                sb.add(o.pts[q]), sb.add(o.pts[q + 1]);
+                if (sb.overlaps(cb)) {
+                    if (cur.pts.empty()) cur.pts.push_back(o.pts[q]), cur.kind.push_back(q < o.kind.size() ? o.kind[q] : kGround), cur.box.add(o.pts[q]);
+                    cur.pts.push_back(o.pts[q + 1]), cur.kind.push_back(q + 1 < o.kind.size() ? o.kind[q + 1] : kGround), cur.box.add(o.pts[q + 1]);
+                } else if (!cur.pts.empty()) {
+                    nr.push_back(std::move(cur));
+                    cur = NearRoad{{}, o.hw, {}, {}};
+                }
+            }
+            if (!cur.pts.empty()) nr.push_back(std::move(cur));
+        }
+        const double sMid = 0.5 * (s0 + s1), skip = 0.5 * (s1 - s0) + 60.0;
+        std::vector<size_t> own;
+        {
+            const Box ob = fb.expanded(ownHw + 20.0);
+            for (size_t q = 0; q + 1 < r.pts.size(); ++q) {
+                const double sq = q * r.step;
+                if (std::abs(sq - sMid) < skip && std::abs(sq + r.step - sMid) < skip) continue;
+                if (ob.contains(r.pts[q]) || ob.contains(r.pts[q + 1])) own.push_back(q);
+            }
+        }
+        auto open = [&](V2 p, bool full, bool wet = true) {
+            if (clearance(nr, p, 30.0) < 30.0) return false;
+            for (size_t q : own)
+                if (distToSegment(p, r.pts[q], r.pts[q + 1]) - ownHw < 15.0) return false;
+            if (!full) return true;
+            double cs;
+            const double ground = T.sample(p.x, p.y, &cs);
+            if (woodsField(p.x, p.y, cs, T.seed) > 0.15) return false;
+            return !wet || T.water(p, 3.0) <= ground;
+        };
+        for (V2 p : {A, B, A2, B2, (A + B2) * 0.5})
+            if (!open(p, true)) return false;
+        std::vector<std::pair<V2, bool>> loop;  // (post, corner)
+        auto straight = [&](V2 a, V2 b) {  // a's post .. (not b's)
+            const int k = std::max(1, (int)std::ceil(dist(a, b) / kSpacing));
+            for (int q = 0; q < k; ++q) loop.push_back({lerp(a, b, (double)q / k), q == 0});
+        };
+        straight(A2, A);
+        const int m = std::max(2, (int)std::ceil((s1 - s0) / kSpacing));
+        for (int k = 0; k < m; ++k) {
+            const double s = s0 + (s1 - s0) * k / m;
+            const Sta q = staAt(r, s);
+            loop.push_back({q.p + q.n * (edgeAt(s) + sg * off), k == 0});
+        }
+        straight(B, B2);
+        straight(B2, A2);
+        Stamp near1;  // (this road's stamp beside the field)
+        near1.reach = st.reach, near1.ramp = st.ramp, near1.box = st.box;
+        {
+            const size_t a = std::max(sample(std::max(0.0, s0 - 60.0)), i0), b = std::min(sample(s1 + 60.0), i0 + st.pts.size() - 1);
+            near1.pts.assign(st.pts.begin() + (a - i0), st.pts.begin() + (b - i0) + 1);
+        }
+        const double reach = 0.5 * r.nominalWidth + (ew.flat + ew.fadeMin + ew.fadePerM * 2.5) * st.reach + 12.0 + off;
+        // The ground at every third post and the corners, in between eased
+        // along (flat ground: the posts stand 0.3 m into it).
+        FenceRun run;
+        std::vector<int> exact;
+        for (size_t k = 0; k < loop.size(); ++k) {
+            const auto [p, corner] = loop[k];
+            const bool full = k % 3 == 0 || corner;
+            if (!open(p, full, k % 6 == 0 || corner)) return false;
+            double z = 0;
+            if (full) z = distToSegment(p, qa.p, qb.p) < reach ? groundAt(near1, ew, T, p) : T.height(p), exact.push_back((int)k);
+            run.posts.push_back({p.x, p.y, z, (float)(1.12 + 0.12 * rnd()), corner});
+        }
+        exact.push_back((int)loop.size());  // (the loop closes on post 0)
+        for (size_t e = 0; e + 1 < exact.size(); ++e) {
+            const int a = exact[e], b = exact[e + 1];
+            const double za = run.posts[a].z, zb = run.posts[b % loop.size()].z;
+            for (int k = a + 1; k < b; ++k) run.posts[k].z = za + (zb - za) * (k - a) / (b - a);
+        }
+        for (size_t k = 0; k < loop.size(); ++k) {
+            const FencePost &a = run.posts[k], &b = run.posts[(k + 1) % loop.size()];
+            if (std::abs(a.z - b.z) > 0.4 * std::hypot(a.x - b.x, a.y - b.y)) return false;
+        }
+        run.posts.push_back(run.posts.front());
+        out.push_back(std::move(run));
+        return true;
+    };
+    for (auto [ra, rb] : drawnRanges(r, claims))
+        for (int sg : {1, -1})
+            for (double s = ra + 40.0 + 400.0 * rnd(); s < rb - 40.0;) {
+                const double L = 140.0 + 320.0 * rnd(), D = 90.0 + 210.0 * rnd();
+                if (s + L > rb - 40.0) break;
+                if (field(sg, s, s + L, D) || field(sg, s, s + L, 0.5 * D)) s += L + 250.0 + 900.0 * rnd();
+                else s += 80.0;
+            }
+    return out;
+}
+
+void buildFences(const std::vector<FenceRun>& runs, Builder& B, int lod) {
+    if (lod >= 2) return;
+    const uint32_t cPost = col(108, 94, 78), cRail = col(126, 112, 94);
+    const double rails0[3] = {0.38, 0.72, 1.04}, rails1[2] = {0.5, 1.0};
+    const double* rails = lod == 0 ? rails0 : rails1;
+    const int nRails = lod == 0 ? 3 : 2;
+    for (const FenceRun& run : runs) {
+        const size_t np = run.posts.size();
+        for (size_t k = 0; k + 1 < np; ++k) {  // (the last post is the first again)
+            const FencePost &p = run.posts[k], &q = run.posts[k + 1], &o = run.posts[k > 0 ? k - 1 : np - 2];
+            V2 d = normalize(V2{q.x - p.x, q.y - p.y}) + normalize(V2{p.x - o.x, p.y - o.y});
+            d = length(d) > 1e-6 ? normalize(d) : normalize(V2{q.x - p.x, q.y - p.y});
+            const V2 c{p.x, p.y}, a = d * (p.corner ? 0.1 : 0.07), b = V2{-d.y, d.x} * (p.corner ? 0.1 : 0.07);
+            const double z0 = p.z - 0.3, z1 = p.z + p.h + (p.corner ? 0.12 : 0.0);
+            const uint32_t pc = shade(cPost, 0.9 + 0.2 * frac(mix64((uint64_t)std::llround(p.x * 7) ^ (uint64_t)std::llround(p.y * 13)), 4));
+            const V2 cs[4] = {c - a - b, c + a - b, c + a + b, c - a + b};
+            for (int e = 0; e < 4; ++e) {
+                const V2 u = cs[e], v = cs[(e + 1) % 4];
+                B.quad({u.x, u.y, z0}, {v.x, v.y, z0}, {v.x, v.y, z1}, {u.x, u.y, z1}, shade(pc, e % 2 ? 0.92 : 1.0));
+            }
+            if (lod == 0) B.quad({cs[0].x, cs[0].y, z1}, {cs[1].x, cs[1].y, z1}, {cs[2].x, cs[2].y, z1}, {cs[3].x, cs[3].y, z1}, pc);
+            // The rails to the next post, nailed to the posts' outer face.
+            const V2 dq = normalize(V2{q.x - p.x, q.y - p.y}), side = V2{dq.y, -dq.x} * 0.09;
+            const V2 pa{p.x + side.x, p.y + side.y}, qa{q.x + side.x, q.y + side.y}, th = side * (0.035 / 0.09);
+            for (int e = 0; e < nRails; ++e) {
+                const double za = p.z + rails[e], zb = q.z + rails[e], hr = 0.07;
+                B.quad({pa.x, pa.y, za - hr}, {qa.x, qa.y, zb - hr}, {qa.x, qa.y, zb + hr}, {pa.x, pa.y, za + hr}, cRail);
+                if (lod > 0) continue;
+                const V2 pb = pa + th, qb = qa + th;
+                B.quad({pb.x, pb.y, za - hr}, {qb.x, qb.y, zb - hr}, {qb.x, qb.y, zb + hr}, {pb.x, pb.y, za + hr}, shade(cRail, 0.9));
+                B.quad({pa.x, pa.y, za + hr}, {qa.x, qa.y, zb + hr}, {qb.x, qb.y, zb + hr}, {pb.x, pb.y, za + hr}, shade(cRail, 1.08));
             }
         }
     }

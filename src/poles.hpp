@@ -70,4 +70,18 @@ void buildPoles(const std::vector<PoleLine>& lines, Builder& B, int lod);
 struct WireVtx { float x, y, z, tx, ty, tz, side, radius; };
 void buildWires(const std::vector<PoleLine>& lines, std::vector<uint8_t>& out, double ox, double oy, int lod);
 
+// Wooden post-and-rail fences: now and then along a highway or country road
+// (not freeways or ramps) on flat, open ground, a fence runs beside the road
+// just past its ditch, then turns away at each end and closes behind, boxing
+// off a field (140-460 m along the road, 90-300 m deep). Only where every
+// post is dry, out of the woods, on gentle ground and clear of other roads
+// (30 m) and of the road's own other stretches; planned with the road's
+// utility line (the same job), drawn with its meshes (none far off).
+struct FencePost { double x, y, z; float h; bool corner; };
+struct FenceRun { std::vector<FencePost> posts; };  // a closed loop: the last post is the first
+bool fenceRoad(const Road& r);
+std::vector<FenceRun> planFences(const Road& r, const Stamp& st, const Terrain& T, const Earthworks& ew, const Claims& claims,
+                                 const std::vector<NearRoad>& near);
+void buildFences(const std::vector<FenceRun>& runs, Builder& B, int lod);
+
 }  // namespace rg

@@ -43,7 +43,7 @@ struct SkyParams {
     float cloudWind = 10.0f;   // m/s (the grass's wind direction)
     float cloudShadows = 0.6f;   // how dark the cumulus' shadows are on the ground and in the air (0: none)
     bool cirrusOn = true;      // high clouds: one flat sheet (cheap), for detail in the sky
-    float cirrus = 0.45f;      // how much
+    float cirrus = 0.85f;      // how much
     float cirrusHeight = 9000.0f;  // m above the sea
     float cirrusSize = 1.0f;
     float curvature = 1.0f;    // the Earth's curvature: 1 real, 0 flat, more to exaggerate it

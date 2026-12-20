@@ -9,6 +9,14 @@
 // assembly, its "50" painted out, and the speed's digits put in from the
 // advisory speed plaque with that number (the same lettering).
 //
+// Guide signs (freeway exits) are laid out by the game from pieces made
+// here: white letters and digits (and black digits, for route shields) from
+// Overpass Bold (assets/fonts, SIL OFL), four to a cell, each box the
+// glyph's advance wide and kGlyphBox tall, its baseline kGlyphPad up from
+// the bottom and its capitals kGlyphCap tall ("g:A", "k:7"); the route
+// shields (Interstate, US route, state route); exit arrows; and the green
+// panel with its white border, drawn 9-slice (its 64 px corners kept).
+//
 //   cmake --build build --target sign_atlas && ./build/sign_atlas
 #include <algorithm>
 #include <cmath>
@@ -20,6 +28,8 @@
 #include "stb_image.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
 
 namespace {
 
@@ -232,6 +242,139 @@ Img exitGore(bool left) {
     return o;
 }
 
+// --- guide sign pieces
+
+constexpr int kGlyphBox = 128, kGlyphCap = 90, kGlyphPad = 19;  // (as signs.cpp reads them)
+const float kGreen[3] = {0.0f, 0.42f, 0.25f};
+
+// A glyph: its cell-sized coverage at the left of a kGlyphBox square, and its advance.
+struct Glyph { std::string name; std::vector<float> a; int adv; float rgb[3]; };
+
+std::vector<Glyph> glyphs() {
+    const std::string path = RG_ASSET_DIR "/fonts/Overpass-Bold.ttf";
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { std::fprintf(stderr, "sign_atlas: can't read %s\n", path.c_str()); std::exit(1); }
+    std::vector<unsigned char> ttf;
+    for (int c; (c = std::fgetc(f)) != EOF;) ttf.push_back((unsigned char)c);
+    std::fclose(f);
+    stbtt_fontinfo font;
+    stbtt_InitFont(&font, ttf.data(), stbtt_GetFontOffsetForIndex(ttf.data(), 0));
+    int hx0, hy0, hx1, hy1;
+    stbtt_GetCodepointBox(&font, 'H', &hx0, &hy0, &hx1, &hy1);
+    const float scale = (float)kGlyphCap / (float)hy1;  // (capitals kGlyphCap px tall)
+    std::vector<Glyph> out;
+    auto add = [&](int cp, const std::string& name, bool black) {
+        int adv, lsb, x0, y0, x1, y1;
+        stbtt_GetCodepointHMetrics(&font, cp, &adv, &lsb);
+        stbtt_GetCodepointBitmapBox(&font, cp, scale, scale, &x0, &y0, &x1, &y1);
+        Glyph g{name, std::vector<float>((size_t)kGlyphBox * kGlyphBox, 0.0f), (int)std::lround(adv * scale), {0, 0, 0}};
+        if (g.adv > kGlyphBox) std::fprintf(stderr, "sign_atlas: %s is %d px wide\n", name.c_str(), g.adv), g.adv = kGlyphBox;
+        const int w = x1 - x0, h = y1 - y0;
+        std::vector<unsigned char> bm((size_t)std::max(1, w * h), 0);
+        if (w > 0 && h > 0) stbtt_MakeCodepointBitmap(&font, bm.data(), w, h, w, scale, scale, cp);
+        const int base = kGlyphBox - kGlyphPad;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const int X = x0 + x, Y = base + y0 + y;
+                if (X >= 0 && X < kGlyphBox && Y >= 0 && Y < kGlyphBox) g.a[(size_t)Y * kGlyphBox + X] = bm[(size_t)y * w + x] / 255.0f;
+            }
+        for (float& c : g.rgb) c = black ? 0.0f : 1.0f;
+        out.push_back(std::move(g));
+    };
+    for (char c = 'A'; c <= 'Z'; ++c) add(c, std::string("g:") + c, false);
+    for (char c = '0'; c <= '9'; ++c) add(c, std::string("g:") + c, false);
+    add('/', "g:/", false), add('-', "g:-", false), add(0xBD, "g:half", false);
+    for (char c = '0'; c <= '9'; ++c) add(c, std::string("k:") + c, true);
+    return out;
+}
+
+// A shape drawn at kSrc, supersampled: in(x, y) (0..1 across, 0..1 down) gives the colour (alpha 0: outside).
+template <class F>
+Img drawn(int W, int H, F in) {
+    Img o;
+    o.w = W, o.h = H;
+    o.px.assign((size_t)W * H * 4, 0.0f);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            float acc[4] = {0, 0, 0, 0};
+            for (int j = 0; j < 2; ++j)
+                for (int i = 0; i < 2; ++i) {
+                    float c[4];
+                    in((x + 0.25 + 0.5 * i) / W, (y + 0.25 + 0.5 * j) / H, c);
+                    for (int k = 0; k < 3; ++k) acc[k] += c[k] * c[3];
+                    acc[3] += c[3];
+                }
+            float* p = o.at(x, y);
+            if (acc[3] > 0) for (int k = 0; k < 3; ++k) p[k] = acc[k] / acc[3];
+            p[3] = acc[3] / 4;
+        }
+    return o;
+}
+void set(float* c, float r, float g, float b, float a = 1) { c[0] = r, c[1] = g, c[2] = b, c[3] = a; }
+
+// Interstate shield (M1-1): white edge, red band over blue, the top dipped in the middle.
+Img interstate() {
+    return drawn(kSrc, kSrc, [](double x, double y, float* c) {
+        const double u = 2 * x - 1;
+        auto inShape = [&](double inset) {
+            const double top = 0.045 + 0.045 * std::cos(2 * M_PI * u) + inset, a = std::abs(u) + inset;
+            if (y < top || a > 1) return false;
+            if (y < 0.55) return true;
+            const double t = (y - 0.55) / (0.45 - inset);
+            return t < 1 && a < std::sqrt(1 - t * t) * (1 - inset);
+        };
+        if (!inShape(0)) return set(c, 0, 0, 0, 0);
+        if (!inShape(0.05)) return set(c, 1, 1, 1);
+        if (y < 0.3) return set(c, 0.75f, 0.06f, 0.1f);
+        set(c, 0.0f, 0.22f, 0.55f);
+    });
+}
+// US route shield (M1-4): a white shield on black (the top dipped, the sides
+// straight, then curving in to a point).
+Img usRoute() {
+    return drawn(kSrc, kSrc, [](double x, double y, float* c) {
+        const double u = std::abs(2 * x - 1);
+        set(c, 0.05f, 0.05f, 0.05f);
+        const double top = 0.07 + 0.04 * std::cos(M_PI * std::min(1.0, u / 0.8)) * (u < 0.8 ? 1 : 0) + (u > 0.8 ? 0.03 * (u - 0.8) / 0.08 : 0);
+        double hw = 0.88;
+        if (y > 0.48) {
+            const double t = (y - 0.48) / 0.46;
+            hw = t < 1 ? 0.88 * std::pow(1 - t * t, 0.7) : -1;
+        }
+        if (y > top && y < 0.94 && u < hw) set(c, 1, 1, 1);
+    });
+}
+// State route: a white circle on black.
+Img stateRoute() {
+    return drawn(kSrc, kSrc, [](double x, double y, float* c) {
+        set(c, 0.05f, 0.05f, 0.05f);
+        if (std::hypot(x - 0.5, y - 0.5) < 0.44) set(c, 1, 1, 1);
+    });
+}
+// The exit arrow (up and to the right), white.
+Img exitArrow(bool left) {
+    return drawn(kSrc, kSrc, [left](double x, double y, float* c) {
+        if (left) x = 1 - x;
+        const double a = ((x - 0.5) - (y - 0.5)) / std::sqrt(2.0), b = ((x - 0.5) + (y - 0.5)) / std::sqrt(2.0);
+        set(c, 1, 1, 1, 0);
+        if ((a > -0.6 && a < 0.1 && std::abs(b) < 0.1) || (a >= 0.1 && a < 0.62 && std::abs(b) < (0.62 - a) * 0.72)) set(c, 1, 1, 1);
+    });
+}
+// The guide sign panel (9-slice: 64 px a corner = 0.3 m): green inside a white border, rounded.
+Img guidePanel() {
+    return drawn(kCell, kCell, [](double x, double y, float* c) {
+        const double X = x * kCell, Y = y * kCell, r = 53, bi = 6, bw = 11;
+        auto inside = [&](double inset) {
+            const double R = std::max(0.0, r - inset), x0 = inset + R, x1 = kCell - inset - R, y0 = inset + R, y1 = kCell - inset - R;
+            const double dx = std::max({x0 - X, 0.0, X - x1}), dy = std::max({y0 - Y, 0.0, Y - y1});
+            return R - std::sqrt(dx * dx + dy * dy);
+        };
+        if (inside(0) < 0) return set(c, 0, 0, 0, 0);
+        if (inside(bi) >= 0 && inside(bi + bw) < 0) return set(c, 1, 1, 1);
+        set(c, kGreen[0], kGreen[1], kGreen[2]);
+    });
+}
+
 }  // namespace
 
 int main() {
@@ -275,6 +418,30 @@ int main() {
     cells.push_back({"E5-1R", toCell(exitGore(false))});
     cells.push_back({"E5-1L", toCell(exitGore(true))});
     for (int v = 25; v <= 70; v += 5) cells.push_back({"R2-1-" + std::to_string(v), toCell(speedLimit(v))});
+    // Guide signs' pieces.
+    cells.push_back({"M1-1", toCell(interstate())});
+    cells.push_back({"M1-4", toCell(usRoute())});
+    cells.push_back({"M1-5", toCell(stateRoute())});
+    cells.push_back({"arrow-R", toCell(exitArrow(false))});
+    cells.push_back({"arrow-L", toCell(exitArrow(true))});
+    cells.push_back({"guide", guidePanel()});
+    const size_t firstGlyphCell = cells.size();
+    const std::vector<Glyph> gs = glyphs();
+    for (size_t k = 0; k < gs.size(); k += 4) {  // four a cell
+        Img m;
+        m.w = m.h = kCell;
+        m.px.assign((size_t)kCell * kCell * 4, 0.0f);
+        for (size_t q = k; q < std::min(gs.size(), k + 4); ++q) {
+            const int ox = (int)((q - k) % 2) * kGlyphBox, oy = (int)((q - k) / 2) * kGlyphBox;
+            for (int y = 0; y < kGlyphBox; ++y)
+                for (int x = 0; x < kGlyphBox; ++x) {
+                    float* p = m.at(ox + x, oy + y);
+                    std::copy_n(gs[q].rgb, 3, p);
+                    p[3] = gs[q].a[(size_t)y * kGlyphBox + x];
+                }
+        }
+        cells.push_back({"", m});
+    }
 
     const int rows = ((int)cells.size() + kCols - 1) / kCols, W = kCols * kCell, H = rows * kCell;
     std::vector<unsigned char> out((size_t)W * H * 4, 0);
@@ -286,6 +453,17 @@ int main() {
         for (int y = 0; y < kCell; ++y)
             for (int x = 0; x < kCell; ++x)
                 for (int c = 0; c < 4; ++c) out[(((size_t)(cy + y) * W) + cx + x) * 4 + c] = (unsigned char)std::lround(std::clamp(m.at(x, y)[c], 0.0f, 1.0f) * 255);
+        if (k >= firstGlyphCell) {  // (glyphs: their own boxes, the advance wide)
+            for (size_t q = (k - firstGlyphCell) * 4; q < std::min(gs.size(), (k - firstGlyphCell) * 4 + 4); ++q) {
+                const size_t i = q % 4;
+                std::fprintf(txt, "%s %d %d %d %d\n", gs[q].name.c_str(), cx + (int)(i % 2) * kGlyphBox, cy + (int)(i / 2) * kGlyphBox, gs[q].adv, kGlyphBox);
+            }
+            continue;
+        }
+        if (cells[k].first == "guide") {  // (the whole cell: 9-slice)
+            std::fprintf(txt, "guide %d %d %d %d\n", cx, cy, kCell, kCell);
+            continue;
+        }
         const Box b = bbox(m, {0, 0, kCell - 1, kCell - 1}, [](const float* p) { return p[3] > 0.5f; });
         std::fprintf(txt, "%s %d %d %d %d\n", cells[k].first.c_str(), cx + b.x0, cy + b.y0, b.x1 - b.x0 + 1, b.y1 - b.y0 + 1);
     }

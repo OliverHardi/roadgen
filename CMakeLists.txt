@@ -82,6 +82,8 @@ add_executable(roadgen
   src/post.cpp
   src/rays.cpp
   src/ssao.cpp
+  src/headlights.cpp
+  src/signals.cpp
   src/windlines.cpp
   src/taa.cpp
   src/bridges.cpp

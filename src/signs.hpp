@@ -69,10 +69,30 @@ struct SignLeg {
     std::vector<V2> others;  // the directions of its junction's legs on other roads (away from it)
 };
 
+// A route's marker on a guide sign: its shield and number, and the
+// directions (NORTH, ...) the exit leads to on it.
+struct RouteMark {
+    int kind = -1;  // 0 Interstate (M1-1), 1 US route (M1-4), 2 state route (M1-5); -1 none
+    int number = 0;
+    std::vector<std::string> dirs;
+};
+// A freeway exit, as its signs on the freeway show it: the carriageway it
+// leaves (its side), the freeway's station at the gore's tip, which edge
+// it leaves from, its number ("14", "14A") and where it goes.
+struct ExitSign {
+    int side = 0;
+    double tip = 0;
+    bool left = false;
+    std::string number;
+    RouteMark route;
+};
+
 // The road's signs: posts into B (the road mesh), panels as SignVtx
-// triangles into `panels` (from B's origin). `legs`: its junction legs.
+// triangles into `panels` (from B's origin). `legs`: its junction legs;
+// `exits`: a freeway's exits (their guide signs: 1 mile and 1/2 mile ahead
+// beside the road, an overhead one over the exit lane before the gore).
 void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const Stamp& st,
                     const std::vector<std::pair<double, double>>& ranges, const std::vector<GoreSpan>& spans, const std::vector<Gore>& gores,
-                    const std::vector<SignLeg>& legs, Builder& B, std::vector<uint8_t>& panels, int lod);
+                    const std::vector<SignLeg>& legs, const std::vector<ExitSign>& exits, Builder& B, std::vector<uint8_t>& panels, int lod);
 
 }  // namespace rg

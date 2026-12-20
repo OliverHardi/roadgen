@@ -27,6 +27,7 @@
 #include "gpu.hpp"
 #include "scatter.hpp"
 #include "shadows.hpp"
+#include "headlights.hpp"
 #include "water.hpp"
 #include "rays.hpp"
 #include "ssao.hpp"
@@ -37,6 +38,7 @@
 #include "noise.hpp"
 #include "poles.hpp"
 #include "signs.hpp"
+#include "signals.hpp"
 #include "router.hpp"
 #include "workers.hpp"
 
@@ -63,6 +65,8 @@ public:
     void prepare(SDL_GPUCommandBuffer*& cmd);
     // The lit shaders' shadow block: the sun's, the clouds', TAA's jitter.
     void fillLit(Shadows::U& u) const;
+    // Every lit shader's slot 1 (the sky's light, the shadows, the headlights).
+    void pushLit(SDL_GPUCommandBuffer* cmd) const;
     // Profiling (main.cpp --profile): between passes, profMark submits what's
     // recorded, waits for it and times it (cmd a new one after); in the
     // opaque pass, profSplit also ends the pass and begins it again (returned).
@@ -87,6 +91,8 @@ public:
     Water water;      // the water's look (water.hpp)
     Rays rays;        // light shafts (rays.hpp)
     Ssao ssao;        // ambient occlusion (ssao.hpp)
+    SignalParams signals;   // the junctions' traffic signals: their timing and lit lenses (signals.hpp)
+    Headlights headlights;  // the car's (for now the camera's) headlights, shadowed while the sun's aren't (headlights.hpp)
     WindLines windLines;  // streaks in the air: the wind, and speed (windlines.hpp)
     // The light shafts onto the scene (after the see-through pass; hdr is w x h).
     void renderRays(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* hdr, uint32_t w, uint32_t h);
@@ -166,8 +172,9 @@ private:
         std::vector<uint64_t> cells[3], wcells[3], scells[3];  // road, wires, sign panels
         uint64_t poleSig = 0, poleJob = 0, nearVer = 0, nearSig = 0;
         std::shared_ptr<const std::vector<PoleLine>> poles;
+        std::shared_ptr<const std::vector<FenceRun>> fences;  // (planned with the poles)
     };
-    struct PoleDone { uint64_t key, gen, sig; std::shared_ptr<const std::vector<PoleLine>> poles; };
+    struct PoleDone { uint64_t key, gen, sig; std::shared_ptr<const std::vector<PoleLine>> poles; std::shared_ptr<const std::vector<FenceRun>> fences; };
     std::vector<PoleDone> poleDone_;  // (under mx_)
     int polesInflight_ = 0;
     uint64_t roadsVer_ = 0;  // the set of roads (count, finalized): near roads are looked up again when it changes
@@ -188,6 +195,13 @@ private:
 
     bool selectNode(int level, int64_t x, int64_t y, const double planes[6][4]);
     const Tile* tile(int level, int64_t x, int64_t y);  // resident tile, or null (and requests it)
+    // ... without asking for it: for passes after the frame's requests are
+    // out (a request made then would be dropped with want_, but stay in
+    // requested_, so the tile would never be made again).
+    const Tile* findTile(const TileKey& k) const {
+        auto it = tiles_.find(k);
+        return it == tiles_.end() ? nullptr : &it->second;
+    }
     double nodeSize(int level) const;
     double range(int level) const { return 4.0 * nodeSize(level); }
 
@@ -201,6 +215,8 @@ private:
         uint64_t sig = 0, lastSeen = 0;
         uint32_t bridgeTris = 0;  // of count / 3: bridges' (abutments; the rest is road)
         bool wire = false;        // power line wires (WireVtx; the wire pipeline)
+        SDL_GPUBuffer* lampVb = nullptr;  // junctions: their signals' lit lenses (LampVtx; the lamp pipeline)
+        uint32_t lampCount = 0;
     };
     struct Vtx { float x, y, z; uint32_t c; };
 
@@ -211,8 +227,13 @@ private:
     // In view, or (with shadows) its shadow may be: the box swept away from the sun.
     bool seenOrCasts(const double planes[6][4], double x0, double y0, double z0, double x1, double y1, double z1) const;
     void renderShadows(SDL_GPUCommandBuffer* cmd);
+    void renderHeadlightShadows(SDL_GPUCommandBuffer* cmd);
+    void drawCasters(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float viewProj[16],
+                     const std::function<bool(double, double, double, double, double, double)>& overlaps, bool twoPlanes, bool faceCamera,
+                     float reach);
     SDL_GPUGraphicsPipeline *terrainPipe_ = nullptr, *terrainWirePipe_ = nullptr, *roadPipe_ = nullptr, *roadWirePipe_ = nullptr;
     SDL_GPUGraphicsPipeline *waterPipe_ = nullptr, *waterWirePipe_ = nullptr, *powerWirePipe_ = nullptr, *signPipe_ = nullptr;
+    SDL_GPUGraphicsPipeline* lampPipe_ = nullptr;  // signals' lit lenses (lamp.vert)
     SDL_GPUGraphicsPipeline* waterTracePipe_ = nullptr;  // the reflections, at half the resolution (water.frag:TRACE)
     SDL_GPUTexture* ssr_ = nullptr;                      // ... traced: RGBA16F, half the target's size (premultiplied, weight)
     uint32_t ssrW_ = 0, ssrH_ = 0;
@@ -272,6 +293,8 @@ private:
     // The junction legs by road (for its signs); rebuilt when the junctions change.
     std::unordered_map<EdgeKey, std::vector<SignLeg>, EdgeKeyHash> signLegs_;
     uint64_t signLegsSig_ = 0;
+    std::unordered_map<EdgeKey, std::vector<ExitSign>, EdgeKeyHash> exits_;  // per freeway: its exits' guide signs (signs.hpp)
+    uint64_t exitsSig_ = 0;
     int meshesWanted_ = 0, roadsDrawn_ = 0;
     int64_t roadTris_ = 0, bridgeTris_ = 0;  // drawn this frame
 

@@ -32,9 +32,12 @@ constexpr uint32_t kMeshCap = 4096;     // model instances per variant
 constexpr uint32_t kSlice8Cap = 65536;  // four planes
 constexpr uint32_t kSlice4Cap = 262144; // two planes
 constexpr uint32_t kBillCap = 524288;   // billboards
-constexpr uint32_t kArgs = 96;          // words of indirect draws: models (5 each, from 0), four planes (40), two (44), billboards (48), solid models (5 each, from 52)
+constexpr uint32_t kArgs = 132;         // words of indirect draws: models (5 each, from 0), four planes (40), two (44), billboards (48), solid models (5 each, from 52), near models (5 each, from 92)
 constexpr uint32_t kSolidArgs = 52;
 constexpr uint32_t solidBase() { return kMaxTreeVariants * kMeshCap + kSlice8Cap + kSlice4Cap + kBillCap; }  // the solid models' instances
+constexpr uint32_t kNearArgs = 92;
+constexpr uint32_t kNearCap = 2048;  // near model instances per variant (setNearList: the headlights' maps)
+constexpr uint32_t nearBase() { return solidBase() + kMaxTreeVariants * kMeshCap; }
 constexpr uint32_t kSlots = 4096;       // cells with trees kept on the GPU (~2.9k within 3 km and its spread)
 constexpr uint32_t kMaxCells = 4096;    // drawn per frame
 // The directions a slice picture faces, by angle (45 degrees apart).
@@ -724,7 +727,7 @@ SDL_GPUGraphicsPipeline* Trees::shadowPipe(bool slices) {
     return slot;
 }
 
-void Trees::drawShadow(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float viewProj[16], bool twoPlanes) {
+void Trees::drawShadow(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float viewProj[16], bool twoPlanes, bool faceCamera, float reach) {
     if (!planned_ || !p.on) return;
     struct VertU { float viewProj[16], draw[4], wind[4], var[kMaxTreeVariants][4], frame[kMaxTreeVariants][4], curve[4]; } gu{};
     gu.curve[0] = (float)gCurveK;
@@ -745,14 +748,18 @@ void Trees::drawShadow(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const
         SDL_BindGPUVertexStorageBuffers(pass, 0, &insts_, 1);
         SDL_BindGPUFragmentSamplers(pass, 0, &leafTex, 1);
         for (int solid = 0; solid < 2; ++solid) {
-            if (solid && !(p.opaqueFrom < p.meshDist)) continue;
+            if (solid && (!(p.opaqueFrom < p.meshDist) || reach > 0.0f)) continue;
             for (size_t v = 0; v < vars_.size(); ++v) {
-                gu.draw[0] = (float)((solid ? solidBase() : 0) + v * kMeshCap), gu.draw[1] = p.leafRound, gu.draw[2] = (float)time_, gu.draw[3] = p.sway;
+                // (reach: the near list, models whatever their leaves; else the cut-out ones or the solid ones)
+                const uint32_t first = reach > 0.0f ? nearBase() + (uint32_t)v * kNearCap : (solid ? solidBase() : 0) + (uint32_t)v * kMeshCap;
+                const uint32_t at = reach > 0.0f ? kNearArgs : solid ? kSolidArgs : 0;
+                gu.draw[0] = (float)first, gu.draw[1] = p.leafRound, gu.draw[2] = (float)time_, gu.draw[3] = p.sway;
                 SDL_PushGPUVertexUniformData(cmd, 0, &gu, sizeof(gu));
-                SDL_DrawGPUIndexedPrimitivesIndirect(pass, args_, (uint32_t)(((solid ? kSolidArgs : 0) + v * 5) * sizeof(uint32_t)), 1);
+                SDL_DrawGPUIndexedPrimitivesIndirect(pass, args_, (uint32_t)((at + v * 5) * sizeof(uint32_t)), 1);
             }
         }
     }
+    if (reach > 0.0f) return;  // (the near list: models only)
     if (SDL_GPUGraphicsPipeline* pipe = shadowPipe(true)) {
         SDL_BindGPUGraphicsPipeline(pass, pipe);
         SDL_BindGPUVertexStorageBuffers(pass, 0, &insts_, 1);
@@ -762,7 +769,7 @@ void Trees::drawShadow(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const
         gu.curve[1] = sl > 1e-6 ? (float)(sx / sl) : 1.0f, gu.curve[2] = sl > 1e-6 ? (float)(sy / sl) : 0.0f;
         for (int l = 0; l < (twoPlanes ? 2 : 1); ++l) {
             gu.draw[0] = (float)(kMaxTreeVariants * kMeshCap + (l >= 1 ? kSlice8Cap : 0));
-            gu.draw[1] = -1.0f, gu.draw[2] = (float)time_, gu.draw[3] = p.sway;
+            gu.draw[1] = faceCamera ? -2.0f : -1.0f, gu.draw[2] = (float)time_, gu.draw[3] = p.sway;
             SDL_PushGPUVertexUniformData(cmd, 0, &gu, sizeof(gu));
             SDL_DrawGPUPrimitivesIndirect(pass, args_, (uint32_t)((40 + 4 * l) * sizeof(uint32_t)), 1);
         }
@@ -783,7 +790,7 @@ bool Trees::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount 
     pool_ = gpu.buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, kSlots * kTreesPerCell * sizeof(TreeInst));
     cells_ = gpu.buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, kMaxCells * sizeof(CellGpu));
     insts_ = gpu.buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                        (2 * kMaxTreeVariants * kMeshCap + kSlice8Cap + kSlice4Cap + kBillCap) * sizeof(Out));  // (solid models last)
+                        (2 * kMaxTreeVariants * kMeshCap + kSlice8Cap + kSlice4Cap + kBillCap + kMaxTreeVariants * kNearCap) * sizeof(Out));  // (solid models, then the near ones)
     args_ = gpu.buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_INDIRECT, kArgs * sizeof(uint32_t));
     gen_ = gpu.computePipeline("trees.comp");
     const bool ok = sampler_ && pool_ && cells_ && insts_ && args_ && gen_ && loadAssets() && meshPipe(false) && slicePipe(false);
@@ -1169,6 +1176,8 @@ void Trees::plan(const std::vector<Cell>& cells, V2 cam, double camZ, const doub
         args[v * 5 + 0] = vars_[v].indices, args[v * 5 + 2] = vars_[v].firstIndex, args[v * 5 + 3] = (uint32_t)vars_[v].baseVertex;
         uint32_t* sa = args + kSolidArgs + v * 5;
         sa[0] = vars_[v].indices, sa[2] = vars_[v].firstIndex, sa[3] = (uint32_t)vars_[v].baseVertex;
+        uint32_t* na = args + kNearArgs + v * 5;
+        na[0] = vars_[v].indices, na[2] = vars_[v].firstIndex, na[3] = (uint32_t)vars_[v].baseVertex;
     }
     args[40] = 4 * 6;  // four planes, two triangles each
     args[44] = 2 * 6;
@@ -1178,6 +1187,7 @@ void Trees::plan(const std::vector<Cell>& cells, V2 cam, double camZ, const doub
         for (int i = 0; i < 4; ++i) cu_.planes[q][i] = (float)planes[q][i];
     cu_.cam[0] = std::min(p.opaqueFrom, p.meshDist), cu_.cam[1] = (float)solidBase(), cu_.cam[2] = (float)gCurveK;
     std::memcpy(cu_.sweep, sweep_, sizeof(cu_.sweep));
+    cu_.near[0] = std::max(0.0f, nearReach_), cu_.near[1] = (float)nearBase(), cu_.near[2] = (float)kNearCap, cu_.near[3] = 0;
     cu_.lod[0] = p.meshDist, cu_.lod[1] = std::max(p.meshDist, p.slice8Dist), cu_.lod[2] = std::max(p.slice8Dist, p.maxDist), cu_.lod[3] = p.lodJitter;
     cu_.cap[0] = kMeshCap, cu_.cap[1] = kSlice8Cap, cu_.cap[2] = kSlice4Cap, cu_.cap[3] = (uint32_t)vars_.size();
     for (size_t v = 0; v < vars_.size(); ++v) cu_.bounds[v][0] = vars_[v].height, cu_.bounds[v][1] = vars_[v].radius;

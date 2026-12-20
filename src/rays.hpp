@@ -30,7 +30,7 @@ struct RaysParams {
     float clouds = 1.0f;      // how much the clouds' shadows darken the haze past the shadow map (crepuscular rays; 0: none)
     float forward = 0.8f;     // how much it scatters forward (0: every way alike, toward 1: only toward the sun)
     int steps = 6;            // a frame, near and again past the shadows' reach (the frames before fill in)
-    float history = 0.9f;     // how much of the frames before stays in each
+    float history = 0.5f;     // how much of the frames before stays in each
 };
 
 class Rays {

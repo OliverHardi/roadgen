@@ -37,6 +37,7 @@ struct Builder {
     std::vector<uint8_t>& out;  // packed Vtx
     double ox, oy;
     size_t bridgeVerts = 0;  // of these, bridges' (abutments)
+    std::vector<uint8_t>* lamps = nullptr;  // junctions: their signals' lit lenses (LampVtx, signals.hpp)
     void vert(const P3& p, uint32_t c) {
         const float v[3] = {(float)(p.x - ox), (float)(p.y - oy), (float)p.z};
         const size_t n = out.size();

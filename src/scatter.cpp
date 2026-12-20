@@ -80,15 +80,20 @@ std::vector<uint8_t> grassMask(const std::vector<float>& h, const std::vector<fl
         }
     // Off the pavement and its gravel verge (and a little more, easing in),
     // but for a grass median and a dirt track's grass (between its ruts,
-    // thinner on its verges).
+    // thinner on its verges). The same clearing on its own, whatever grows
+    // there (cl: 1 clear of the roads), for the terrain shader's gravel by
+    // the verges (fading to the ground's own material where the tufts start).
+    std::vector<float> cl(m.size(), 1.0f);
     const Box tileBox{{ox, oy}, {ox + kLeaf, oy + kLeaf}};
     auto clearAround = [&](const Box& b, auto&& factor) {
         const int u0 = std::max(0, (int)std::floor((b.lo.x - ox) / tex)), u1 = std::min(kGrassRes - 1, (int)std::ceil((b.hi.x - ox) / tex));
         const int v0 = std::max(0, (int)std::floor((b.lo.y - oy) / tex)), v1 = std::min(kGrassRes - 1, (int)std::ceil((b.hi.y - oy) / tex));
         for (int v = v0; v <= v1; ++v)
             for (int u = u0; u <= u1; ++u) {
-                float& t = m[(size_t)v * kGrassRes + u];
-                if (t > 0.0f) t *= (float)factor(V2{ox + (u + 0.5) * tex, oy + (v + 0.5) * tex});
+                const size_t q = (size_t)v * kGrassRes + u;
+                const float f = (float)factor(V2{ox + (u + 0.5) * tex, oy + (v + 0.5) * tex});
+                m[q] *= f;
+                cl[q] *= f;
             }
     };
     constexpr double kEase = 0.6;
@@ -160,8 +165,39 @@ std::vector<uint8_t> grassMask(const std::vector<float>& h, const std::vector<fl
             });
         }
     }
-    std::vector<uint8_t> out(m.size());
-    for (size_t q = 0; q < m.size(); ++q) out[q] = (uint8_t)std::lround(std::clamp(m[q], 0.0f, 1.0f) * 255.0f);
+    // A ditch is kept mown: its grass shorter and thinner toward the bottom
+    // (so the dip shows), the ground's own material between.
+    for (const auto& sp : stamps) {
+        const Stamp& st = *sp;
+        if (st.pad() || !st.box.overlaps(tileBox)) continue;
+        const std::vector<StampPt>& g = st.ground();
+        for (size_t i = 0; i + 1 < g.size(); ++i) {
+            const StampPt &a = g[i], &c = g[i + 1];
+            if (a.ditch <= 0.01f && c.ditch <= 0.01f) continue;
+            const double rm = std::max(a.hw + ditchWidth(a.ditch), c.hw + ditchWidth(c.ditch));
+            const V2 pa{a.x, a.y}, pc{c.x, c.y}, e = pc - pa;
+            Box b;
+            b.add(pa), b.add(pc);
+            b = b.expanded(rm);
+            if (!b.overlaps(tileBox)) continue;
+            const double ee = std::max(1e-9, dot(e, e));
+            const int u0 = std::max(0, (int)std::floor((b.lo.x - ox) / tex)), u1 = std::min(kGrassRes - 1, (int)std::ceil((b.hi.x - ox) / tex));
+            const int v0 = std::max(0, (int)std::floor((b.lo.y - oy) / tex)), v1 = std::min(kGrassRes - 1, (int)std::ceil((b.hi.y - oy) / tex));
+            for (int v = v0; v <= v1; ++v)
+                for (int u = u0; u <= u1; ++u) {
+                    const V2 p{ox + (u + 0.5) * tex, oy + (v + 0.5) * tex};
+                    const double t = std::clamp(dot(p - pa, e) / ee, 0.0, 1.0);
+                    const double dep = a.ditch + (c.ditch - a.ditch) * t, hw = a.hw + (c.hw - a.hw) * t;
+                    const double mow = ditchProfile(dist(p, pa + e * t) - hw, dep) * std::min(1.0, dep / 0.6);
+                    if (mow > 0) m[(size_t)v * kGrassRes + u] *= (float)(1.0 - 0.6 * mow);
+                }
+        }
+    }
+    std::vector<uint8_t> out(2 * m.size());
+    for (size_t q = 0; q < m.size(); ++q) {
+        out[2 * q] = (uint8_t)std::lround(std::clamp(m[q], 0.0f, 1.0f) * 255.0f);
+        out[2 * q + 1] = (uint8_t)std::lround(std::clamp(cl[q], 0.0f, 1.0f) * 255.0f);
+    }
     return out;
 }
 
@@ -335,7 +371,7 @@ bool Scatter::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCoun
     kind_ = kind;
     p = kind.defaults;
     ownMasks_ = masksFrom == nullptr;
-    masks_ = ownMasks_ ? gpu.texture(kGrassRes, kGrassRes, SDL_GPU_TEXTUREFORMAT_R8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, layers) : masksFrom->masks_;
+    masks_ = ownMasks_ ? gpu.texture(kGrassRes, kGrassRes, SDL_GPU_TEXTUREFORMAT_R8G8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, layers) : masksFrom->masks_;
     gen_ = gpu.computePipeline("scatter.comp");
     insts_ = gpu.buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
                         (kind.caps[0] + kind.caps[1] + kind.caps[2]) * 48);
@@ -364,7 +400,7 @@ void Scatter::shutdown() {
 }
 
 void Scatter::uploadMask(uint32_t layer, const std::vector<uint8_t>& mask) {
-    if (masks_ && ownMasks_ && mask.size() == (size_t)kGrassRes * kGrassRes) gpu_->uploadTexture(masks_, mask.data(), kGrassRes, kGrassRes, 1, layer);
+    if (masks_ && ownMasks_ && mask.size() == (size_t)2 * kGrassRes * kGrassRes) gpu_->uploadTexture(masks_, mask.data(), kGrassRes, kGrassRes, 2, layer);
 }
 
 void Scatter::ui() {

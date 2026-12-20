@@ -114,6 +114,9 @@ struct Params {
     // At-grade intersections
     float minApproachAngle = 70.0f;   // minor roads meet the major road at least this square (deg)
     float signalImportance = 0.45f;   // crossroads of two roads this important get traffic signals
+    float teeSignalChance = 0.5f;     // T junctions of a highway with a highway (at a node or a branch) given signals
+    float countryTeeImportance = 0.24f;    // ... and of a country road with a highway, the country road this important,
+    float countryTeeSignalChance = 0.35f;  // ... this often
     float roundaboutChance = 0.07f;   // otherwise-plain crossroads of equal class built as roundabouts
     float staggerChance = 0.2f;       // otherwise-plain (unsignalized) crossroads split into two staggered T's
     float staggerOffset[2] = {160.0f, 150.0f};  // first staggered T's distance from the node, then spacing between them (m)

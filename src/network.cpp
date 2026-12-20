@@ -439,7 +439,19 @@ const NodePlan& Network::nodePlan(int64_t cx, int64_t cy) {
     else if (!np.freewayOver.empty()) np.family = kIxRoundabout;  // the town's interchange
     else if (n == 2) np.family = kIxJoint;
     else if (n >= 5 || freewayEnds || major < 0) np.family = kIxRoundabout;
-    else if (n == 3) np.family = kIxTee;
+    else if (n == 3) {
+        np.family = kIxTee;
+        // Signals: a highway meeting a highway half the time, a busy country road meeting one a third of it.
+        int hw = 0;
+        float countryImp = 1;
+        for (const L& x : legs) {
+            if (x.leg.edge.roadClass == kHighway) ++hw;
+            else countryImp = std::min(countryImp, x.leg.edge.importance);
+        }
+        const double roll = unitFromHash(hashCombine(h, 0x5197));
+        if ((hw == 3 && roll < P.teeSignalChance) || (hw == 2 && countryImp >= P.countryTeeImportance && roll < P.countryTeeSignalChance))
+            np.control = kCtlSignals;
+    }
     else {
         np.family = kIxCross;
         float minorImp = 0;

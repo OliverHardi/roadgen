@@ -27,6 +27,7 @@ layout(set = 2, binding = 0) uniform U {
     vec4 uBounds[8];  // per variant: height, radius (m)
     vec4 uThin;       // thin out from (m), share kept at the end, mean size, two planes out to (m)
     vec4 uSweep;      // a shadow's reach away from the sun (m; xyz), kept within (m) of the camera (0: no shadows)
+    vec4 uNear;       // the near list (the headlights' maps): models within (m; 0: none), its first instance, per variant
 };
 
 const uint kPerCell = 512u;
@@ -72,8 +73,14 @@ void main() {
         else if (d < uThin.w * j) { list = 9u; at = 45u; first = 8u * uCap.x + uCap.y; }
         else { list = 10u; at = 49u; first = 8u * uCap.x + uCap.y + uCap.z; }
         uint cap = list < 8u ? uCap.x : list == 8u ? uCap.y : list == 9u ? uCap.z : (uCap.w & ~255u);
+        Out o = Out(vec4(base, s), vec4(cos(yaw), sin(yaw), float(v), tint));
+        if (list < 8u && d < uNear.x) {  // (also into the near list)
+            uint ns = atomicAdd(args[92u + v * 5u + 1u], 1u);
+            if (ns < uint(uNear.z)) outs[uint(uNear.y) + v * uint(uNear.z) + ns] = o;
+            else atomicAdd(args[92u + v * 5u + 1u], 0xffffffffu);
+        }
         uint slot = atomicAdd(args[at], 1u);
         if (slot >= cap) { atomicAdd(args[at], 0xffffffffu); continue; }
-        outs[first + slot] = Out(vec4(base, s), vec4(cos(yaw), sin(yaw), float(v), tint));
+        outs[first + slot] = o;
     }
 }

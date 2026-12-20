@@ -69,7 +69,23 @@ struct StampPt {
     // line's lateral offset from (x, y) along (nx, ny), how much of a dirt
     // track the road is here (grass between its ruts and on its verges).
     float grassMedian = 0, ref = 0, dirt = 0;
+    // A ditch either side (its depth below the level strip; 0: none): along
+    // roads on flat ground, easing out toward structures, walls and ends.
+    float ditch = 0;
 };
+
+// The ditch's cross-section past the paved edge (e m out), as a fraction
+// of its depth: the verge, a 1:3 foreslope, a flat bottom, a 1:2 backslope;
+// ditchWidth: where it's back up (from the paved edge).
+inline double ditchWidth(double depth) { return 1.2 + 3.0 * depth + 1.5 + 2.0 * depth; }
+inline double ditchProfile(double e, double depth) {
+    constexpr double e0 = 1.2, bottom = 1.5;
+    const double e1 = e0 + 3.0 * depth, e2 = e1 + bottom, e3 = e2 + 2.0 * depth;
+    if (e <= e0 || e >= e3) return 0.0;
+    if (e < e1) return (e - e0) / (e1 - e0);
+    if (e <= e2) return 1.0;
+    return (e3 - e) / (e3 - e2);
+}
 
 // Walls: the ground drops to its walled level this far inside the paved
 // edge (under the pavement, so the drop is complete at the wall's face on
@@ -104,6 +120,10 @@ struct Stamp {
     float padZ = 0;
     float ringRadius = 0, ringWidth = 0;
     std::vector<std::vector<V2>> splitters;
+    // A junction on a deck: two or more of its legs are bridges at their
+    // mouths (or one, the pad high over the ground): no fill under it, the
+    // ground held below it as under a bridge, no abutments or wing walls.
+    bool deck = false;
     bool pad() const { return !outline.empty(); }
 };
 

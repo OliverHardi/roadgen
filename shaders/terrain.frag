@@ -8,6 +8,7 @@ layout(location = 5) in vec2 vWorld;    // world position modulo 4096 m
 layout(location = 6) in vec2 vCanopy;   // the canopy: woods' cover (the mesh's: coarse), its rise (0..1)
 layout(location = 7) in vec3 vNodeUV;   // position across the node, its tile's layer
 layout(location = 8) in float vMorph;
+layout(location = 10) flat in float vMask;  // its tile has a grass mask (the road clearing: the gravel)
 layout(location = 9) in float vBank;    // how high over the water nearby (m)   // how far into its morph to the coarser level (0..1)
 // params: fog density, water level, wireframe, portal count. Portals: per
 // tunnel mouth, (face centre - camera xy, crown - camera z, half width) and
@@ -27,6 +28,7 @@ layout(set = 2, binding = 3) uniform sampler2DArray uCover;  // the woods' cover
 layout(set = 2, binding = 2) uniform sampler2D uGrassNrm;    // ... and normals (tangent space, OpenGL convention: +y up the image; trilinear)
 layout(set = 2, binding = 4) uniform sampler2DArray uSlope;  // the ground's slope (dz/dx, dz/dy) per height sample, per tile (linear)
 layout(set = 2, binding = 5) uniform sampler2D uCanopyTex;   // the woods from above, tiling (view3d.cpp: makeCanopyTexture): colour multiplier, halved
+layout(set = 2, binding = 9) uniform sampler2DArray uMask;    // level-0 tiles' grass masks (scatter.cpp): g, how clear of the roads (0.5 m texels)
 layout(set = 2, binding = 6) uniform sampler2D uCanopyNrm;   // ... its normals (world: x, y up the tile)
 layout(location = 0) out vec4 frag;
 layout(location = 1) out vec2 fragDist;  // how far (m): the water's reflections and refraction read it (view3d.cpp); the share of
@@ -94,7 +96,8 @@ vec4 groundSample(sampler2D t, Scale sc, vec2 offset) {
 }
 
 // The sky's light (sky.cpp; 1 at the reference sun) and the fog toward the sun.
-layout(set = 3, binding = 1) uniform SkyU { vec4 uSunCol; vec4 uAmbCol; vec4 uFogSun; mat4 uShadowM[3]; vec4 uShadowTexel; vec4 uShadowOn; vec4 uCloudSh; vec4 uJit; };
+layout(set = 3, binding = 1) uniform SkyU { vec4 uSunCol; vec4 uAmbCol; vec4 uFogSun; mat4 uShadowM[3]; vec4 uShadowTexel; vec4 uShadowOn; vec4 uCloudSh; vec4 uJit;
+                                       mat4 uHeadM[2]; vec4 uHeadPos[2]; vec4 uHeadF; vec4 uHeadR; vec4 uHeadCol; vec4 uHeadBeam; vec4 uHeadMap; };  // (the headlights: headlights.glsl)
 // The sun's shadows (shadows.cpp: three cascades, camera-relative; texel
 // sizes (m) and the fade's start; on, out to (m), filter width (uv), strength).
 // The point is moved off its surface (along its normal and toward the sun) by
@@ -145,6 +148,7 @@ float shadowMapAt(vec3 rel, vec3 n) {
 // their gamma. The fog colours are linear (sky.cpp), but the fog is mixed
 // in as it always was, over display values (by gamma alone, so fully
 // fogged is the sky's own linear colour at the horizon).
+#include "headlights.glsl"
 vec3 toLinear(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
 vec3 toDisplay(vec3 c) { return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)); }
 vec3 fogAt(vec3 rel) { return mix(uFogColor.rgb, uFogSun.rgb, pow(0.5 + 0.5 * dot(normalize(rel), normalize(uSun.xyz)), uFogSun.w)); }
@@ -266,6 +270,19 @@ void main() {
     float wRock = smoothstep(0.45, 0.75, 1.0 - n.z) * (1.0 - wCanopy);  // steep
     c = mix(c, vec3(0.42, 0.40, 0.37), wRock);
     nl = normalize(mix(nl, n, wRock));
+    // Gravel by the roads: the verges' own (their mesh's colour, road.frag),
+    // over the ground they run into, fading to whatever the ground is where
+    // the tufts start (the grass mask's road clearing, its edge broken up as
+    // the grass's is). Level-0 tiles only: gone by where they morph to the next.
+    if (vMask > 0.5) {
+        float clr = texture(uMask, vec3(vNodeUV.xy, vNodeUV.z)).g;
+        if (clr < 0.999) {
+            float bn = 0.6 * vnoise(vWorld + vec2(211.0, 37.0), 3.0) + 0.4 * vnoise(vWorld + vec2(59.0, 401.0), 1.2);
+            float wGravel = (1.0 - smoothstep(0.0, 1.0, clr * 1.3 - 0.15 + 0.3 * bn)) * (1.0 - vMorph);
+            c = mix(c, vec3(128.0, 120.0, 104.0) / 255.0, wGravel);
+            nl = normalize(mix(nl, n, wGravel));
+        }
+    }
     // Lake, river and sea beds (under the water pass): the shore's dirt and
     // sand, wet, going over to silt deeper.
     if (vHeight < vWater) {
@@ -274,9 +291,10 @@ void main() {
     }
     float diff = max(dot(nl, normalize(uSun.xyz)), 0.0) * shadowAt(vRel, n);
     vec3 amb = 0.38 * uAmbCol.rgb, lit = amb + 0.72 * diff * uSunCol.rgb;
+    vec3 hl = headlightAt(vRel, nl, n, 0.0), alb = toLinear(c);
     c *= lit;
     if (uParams.z > 0.5) c = c * 0.55 + 0.25;  // wireframe: lighter lines against the sky
     float f = 1.0 - exp(-length(vRel) * uParams.x);
-    frag = vec4(toLinear(mix(c, toDisplay(fogAt(vRel)), f)), 1.0);
-    fragDist = vec2(length(vRel), dot(amb, vec3(0.2126, 0.7152, 0.0722)) / max(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 1e-4) * (1.0 - f));
+    frag = vec4(toLinear(mix(c, toDisplay(fogAt(vRel)), f)) + alb * hl * (1.0 - f), 1.0);
+    fragDist = vec2(length(vRel), dot(amb, vec3(0.2126, 0.7152, 0.0722)) / max(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 1e-4) * (1.0 - f) * headShare(lit, hl));
 }

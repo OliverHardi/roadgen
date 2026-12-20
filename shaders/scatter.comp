@@ -12,7 +12,7 @@
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) uniform sampler2DArray uHeights;  // (height, forest, detail mask, water), per tile
-layout(set = 0, binding = 1) uniform sampler2DArray uMask;     // where grass grows (0..1), level-0 tiles, 0.5 m
+layout(set = 0, binding = 1) uniform sampler2DArray uMask;     // where grass grows (0..1; g: clear of the roads), level-0 tiles, 0.5 m
 struct Chunk {
     vec4 a;   // origin - camera (xy), tile layer, the most of the full density it keeps anywhere
     vec4 b;   // origin within its node (m, xy), -, -

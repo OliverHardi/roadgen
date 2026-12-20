@@ -51,7 +51,7 @@ void main() {
     } else {
         // A billboard: turned to the camera (about the trunk); the pictures
         // either side of the view's direction (in the tree's frame), cross-faded.
-        vec2 toCam = uDraw.y < -0.5 ? uCurve.yz : -b.p.xy;
+        vec2 toCam = uDraw.y < -0.5 && uDraw.y > -1.5 ? uCurve.yz : -b.p.xy;  // (-2: the headlights' maps, turned to the camera)
         float l = length(toCam);
         vec2 w = l > 1e-3 ? toCam / l : vec2(1.0, 0.0);
         d = vec2(cs.x * w.x + cs.y * w.y, -cs.y * w.x + cs.x * w.y);

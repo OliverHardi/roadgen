@@ -163,11 +163,160 @@ struct Out {
     }
 };
 
+// --- guide signs (freeway exits): laid out from the atlas's pieces
+
+// The glyphs' boxes (as tools/sign_atlas.cpp makes them): kGlyphBox px tall,
+// the baseline kGlyphPad px up, capitals kGlyphCap px tall.
+constexpr double kGlyphBox = 128, kGlyphCap = 90, kGlyphPad = 19;
+const uint32_t kSteel = col(150, 152, 150);
+
+// What a guide sign shows: a tab with the exit's number on top, the route's
+// shield and its directions, then a line (the distance) or the exit arrow.
+struct Guide {
+    std::string tab;
+    RouteMark route;
+    std::string line;  // "1 MILE", "\x01 MILE" (half)
+    int arrow = 0;     // 1: up right, -1: up left
+    bool tabLeft = false;
+};
+// Sizes (m): MUTCD freeway guide signs, about.
+constexpr double kCapMain = 0.34, kCapSmall = 0.30, kShield = 0.95, kMargin = 0.35, kTabH = 0.62, kArrow = 0.8;
+
+const Pic* glyph(char c, bool black) {
+    if (c == '\x01') return pic("g:half");
+    return pic(std::string(black ? "k:" : "g:") + c);
+}
+double textWidth(const std::string& t, double cap, bool black = false) {
+    double w = 0;
+    for (char c : t) {
+        if (c == ' ') { w += 0.42 * cap; continue; }
+        if (const Pic* g = glyph(c, black)) w += cap * kGlyphBox / kGlyphCap / g->aspect;
+    }
+    return w;
+}
+double shieldW(const RouteMark& m) {
+    const Pic* p = pic(m.kind == 0 ? "M1-1" : m.kind == 1 ? "M1-4" : "M1-5");
+    return p ? kShield / p->aspect : kShield;
+}
+struct GuideSize { double w, h, tabW; };
+GuideSize measure(const Guide& g) {
+    double row1 = 0;
+    if (g.route.kind >= 0) {
+        row1 = shieldW(g.route);
+        double dw = 0;
+        for (const std::string& d : g.route.dirs) dw = std::max(dw, textWidth(d, kCapSmall));
+        if (dw > 0) row1 += 0.3 + dw;
+    } else row1 = textWidth("EXIT", kCapMain);
+    const double row2 = g.arrow ? kArrow : textWidth(g.line, kCapSmall);
+    const double w = std::max(2.6, std::max(row1, row2) + 2 * kMargin);
+    const double h = 0.3 + kShield + 0.3 + (g.arrow ? kArrow : kCapSmall) + 0.3;
+    return {w, h, textWidth(g.tab, kCapSmall) + 0.55};
+}
+
+// Draws it onto the plane at c (u: right, as its traffic sees it; n: toward it).
+struct GuideOut {
+    std::vector<uint8_t>& panels;
+    const Builder& B;
+    V3 c, u, n;
+    void vert(double x, double y, double d, float s, float t) {
+        const V3 p = c + u * x + V3{0, 0, y} + n * d;
+        SignVtx v{(float)(p.x - B.ox), (float)(p.y - B.oy), (float)p.z, (uint16_t)std::lround(s * 65535.0), (uint16_t)std::lround(t * 65535.0),
+                  (int8_t)std::lround(n.x * 127), (int8_t)std::lround(n.y * 127), (int8_t)std::lround(n.z * 127), 0};
+        const size_t k = panels.size();
+        panels.resize(k + sizeof v);
+        std::memcpy(panels.data() + k, &v, sizeof v);
+    }
+    void quad(double x0, double y0, double x1, double y1, double d, float s0, float t0, float s1, float t1) {  // (t0: the top)
+        vert(x0, y1, d, s0, t0), vert(x0, y0, d, s0, t1), vert(x1, y0, d, s1, t1);
+        vert(x0, y1, d, s0, t0), vert(x1, y0, d, s1, t1), vert(x1, y1, d, s1, t0);
+    }
+    void pic(const Pic& p, double x0, double y0, double x1, double y1, double d) { quad(x0, y0, x1, y1, d, p.u0, p.v0, p.u1, p.v1); }
+    // The green panel, 9-slice: its corners 0.3 m.
+    void panel(double x0, double y0, double x1, double y1, double d) {
+        const Pic* g = rg::pic("guide");
+        if (!g) return;
+        const double k = 0.3;
+        const double xs[4] = {x0, x0 + k, x1 - k, x1}, ys[4] = {y1, y1 - k, y0 + k, y0};
+        const float du = 0.25f * (g->u1 - g->u0), dv = 0.25f * (g->v1 - g->v0);
+        const float us[4] = {g->u0, g->u0 + du, g->u1 - du, g->u1}, vs[4] = {g->v0, g->v0 + dv, g->v1 - dv, g->v1};
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 3; ++i) quad(xs[i], ys[j + 1], xs[i + 1], ys[j], d, us[i], vs[j], us[i + 1], vs[j + 1]);
+    }
+    double text(const std::string& t, double x, double base, double cap, double d, bool black = false) {
+        const double h = cap * kGlyphBox / kGlyphCap, y0 = base - cap * kGlyphPad / kGlyphCap;
+        for (char ch : t) {
+            if (ch == ' ') { x += 0.42 * cap; continue; }
+            const Pic* g = glyph(ch, black);
+            if (!g) continue;
+            const double w = h / g->aspect;
+            pic(*g, x, y0, x + w, y0 + h, d);
+            x += w;
+        }
+        return x;
+    }
+    // The sign, its panel's middle at c.
+    void draw(const Guide& g, const GuideSize& z) {
+        const double hw = 0.5 * z.w, hh = 0.5 * z.h;
+        panel(-hw, -hh, hw, hh, 0.0);
+        // The tab, on top at the exit's side (behind the panel's edge).
+        const double tx0 = g.tabLeft ? -hw : hw - z.tabW, tx1 = tx0 + z.tabW, ty0 = hh - 0.1, ty1 = ty0 + kTabH;
+        panel(tx0, ty0, tx1, ty1, -0.006);
+        text(g.tab, tx0 + 0.275, ty0 + 0.1 + 0.5 * (kTabH - 0.1 - kCapSmall), kCapSmall, 0.006);
+        // Row 1: the shield and the directions (or EXIT), centred.
+        const double r1 = hh - 0.3 - 0.5 * kShield;  // (its middle)
+        if (g.route.kind >= 0) {
+            double dw = 0;
+            for (const std::string& d : g.route.dirs) dw = std::max(dw, textWidth(d, kCapSmall));
+            const double sw = shieldW(g.route), total = sw + (dw > 0 ? 0.3 + dw : 0.0), x0 = -0.5 * total;
+            if (const Pic* sp = rg::pic(g.route.kind == 0 ? "M1-1" : g.route.kind == 1 ? "M1-4" : "M1-5")) pic(*sp, x0, r1 - 0.5 * kShield, x0 + sw, r1 + 0.5 * kShield, 0.01);
+            const std::string num = std::to_string(g.route.number);
+            const bool black = g.route.kind != 0;
+            double cap = g.route.kind == 0 ? 0.32 : 0.36;
+            cap = std::min(cap, cap * 0.72 * sw / std::max(1e-3, textWidth(num, cap, black)));
+            const double nw = textWidth(num, cap, black), ny = g.route.kind == 0 ? r1 - 0.08 - 0.5 * cap : r1 - 0.03 - 0.5 * cap;
+            text(num, x0 + 0.5 * sw - 0.5 * nw, ny, cap, 0.016, black);
+            const size_t nd = g.route.dirs.size();
+            for (size_t k = 0; k < nd; ++k) {
+                const double base = r1 + (0.5 * (double)(nd - 1) - (double)k) * 0.48 - 0.5 * kCapSmall;
+                text(g.route.dirs[k], x0 + sw + 0.3, base, kCapSmall, 0.01);
+            }
+        } else {
+            text("EXIT", -0.5 * textWidth("EXIT", kCapMain), r1 - 0.5 * kCapMain, kCapMain, 0.01);
+        }
+        // Row 2: the distance, or the arrow at the exit's side.
+        const double r2 = -hh + 0.3;  // (its bottom)
+        if (g.arrow) {
+            if (const Pic* a = rg::pic(g.arrow > 0 ? "arrow-R" : "arrow-L")) {
+                const double x0 = g.arrow > 0 ? hw - kMargin - kArrow : -hw + kMargin;
+                pic(*a, x0, r2, x0 + kArrow, r2 + kArrow, 0.01);
+            }
+        } else {
+            text(g.line, -0.5 * textWidth(g.line, kCapSmall), r2, kCapSmall, 0.01);
+        }
+    }
+};
+
+// A square beam from a to b, `half` wide either way of its axis.
+void beam(Builder& B, V3 a, V3 b, double half, uint32_t c) {
+    const V3 d{b.x - a.x, b.y - a.y, b.z - a.z};
+    const double L = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    if (L < 1e-6) return;
+    const V3 ax = d * (1.0 / L);
+    V3 p = std::abs(ax.z) < 0.9 ? V3{0, 0, 1} : V3{1, 0, 0};
+    V3 s{ax.y * p.z - ax.z * p.y, ax.z * p.x - ax.x * p.z, ax.x * p.y - ax.y * p.x};
+    const double sl = std::sqrt(s.x * s.x + s.y * s.y + s.z * s.z);
+    s = s * (1.0 / sl);
+    const V3 t{ax.y * s.z - ax.z * s.y, ax.z * s.x - ax.x * s.z, ax.x * s.y - ax.y * s.x};
+    const V3 o[4] = {s * half + t * half, s * -half + t * half, s * -half + t * -half, s * half + t * -half};
+    for (int k = 0; k < 4; ++k) B.quad(P(a + o[k]), P(a + o[(k + 1) % 4]), P(b + o[(k + 1) % 4]), P(b + o[k]), c);
+    B.quad(P(b + o[0]), P(b + o[1]), P(b + o[2]), P(b + o[3]), c);
+}
+
 }  // namespace
 
 void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const Stamp& st,
                     const std::vector<std::pair<double, double>>& ranges, const std::vector<GoreSpan>& spans, const std::vector<Gore>& gores,
-                    const std::vector<SignLeg>& legs, Builder& B, std::vector<uint8_t>& panels, int lod) {
+                    const std::vector<SignLeg>& legs, const std::vector<ExitSign>& exits, Builder& B, std::vector<uint8_t>& panels, int lod) {
     if (lod >= 2 || r.pts.size() < 2 || atlas().empty()) return;
     Out out{B, panels, lod};
     const double sMax = (r.pts.size() - 1) * r.step;
@@ -311,6 +460,106 @@ void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const
             if (g.a == &r && !g.yellow && r.branch[0].on && g.aTip < 0.5 * sMax && mph >= 20 && mph <= 55)
                 place(std::max(g.aTip, g.aEnd) + 15.0, 0, 10.0, 6, {panelOf(kExitSpeed, "-" + std::to_string(mph))});
     }
+    // A freeway's exits: guide signs 1 mile and 1/2 mile ahead beside the
+    // road (the exit's side: right), and over the exit lane before the gore.
+    if (r.roadClass == kFreeway && !r.isRamp)
+        for (const ExitSign& e : exits) {
+            const int dirn = e.side;
+            const double fwd = dirn == 0 ? 1.0 : -1.0;  // (travel along s)
+            Guide g;
+            g.tab = "EXIT " + e.number, g.route = e.route, g.tabLeft = e.left;
+            // Beside the road, on two posts, its near edge 2.5 m out from the paved edge.
+            for (const auto& [d, line] : {std::pair<double, const char*>{1609.344, "1 MILE"}, {804.672, "\x01 MILE"}}) {
+                g.line = line, g.arrow = 0;
+                const GuideSize z = measure(g);
+                for (int k = 0; k < 8; ++k) {
+                    const double s = e.tip - fwd * (d - 15.0 * k);
+                    if (!ok(s, dirn)) continue;
+                    bool near = false;
+                    for (auto [s2, d2] : taken) near = near || (d2 == dirn && std::abs(s2 - s) < 40.0);
+                    if (near) continue;
+                    const Sta q = staAt(r, s);
+                    const double edge = dirn == 0 ? -r.xs.pavedEdge(0, s) : r.xs.pavedEdge(1, s), out = dirn == 0 ? -1.0 : 1.0;
+                    const double lat = edge + out * (kVergeWidth + 1.5 + 0.5 * z.w);
+                    const V2 at = q.p + q.n * lat, t{q.n.y, -q.n.x};
+                    const V2 n2 = dirn == 0 ? t * -1.0 : t;
+                    const V3 n{n2.x, n2.y, 0}, u{-n2.y, n2.x, 0};
+                    const double edgeZ = q.z - q.bank * edge, bottom = edgeZ + 2.13, zc = bottom + 0.5 * z.h;
+                    for (double side : {-1.0, 1.0}) {
+                        const V2 pp = at + V2{u.x, u.y} * (side * 0.3 * z.w) - n2 * 0.12;
+                        const double gz = std::min(ground(pp), edgeZ);
+                        beam(B, V3{pp.x, pp.y, gz - 0.6}, V3{pp.x, pp.y, zc + 0.35 * z.h}, 0.09, kSteel);
+                    }
+                    GuideOut go{panels, B, V3{at.x, at.y, zc}, u, n};
+                    go.draw(g, z);
+                    taken.push_back({s, dirn});
+                    break;
+                }
+            }
+            // Overhead, on a gantry spanning the carriageway (a box truss from
+            // the median's verge to the outer one, on a latticed frame each
+            // end), the sign over the exit lane (the outermost, then the
+            // deceleration lane) 120 m before the gore: right-hand exits.
+            if (!e.left) {
+                g.line.clear(), g.arrow = 1;
+                const GuideSize z = measure(g);
+                for (int k = 0; k < 6; ++k) {
+                    const double s = e.tip - fwd * (120.0 + (k % 2 ? 1 : -1) * 15.0 * ((k + 1) / 2));
+                    if (!ok(s, dirn)) continue;
+                    const Sta q = staAt(r, s);
+                    const double laneEdge = edgeLat(r, dirn, 1, s), in = -edgeOut(dirn, 1), lw = r.xs.laneWidth();
+                    const double laneMid = laneEdge + in * 0.5 * lw;
+                    const double edge = dirn == 0 ? -r.xs.pavedEdge(0, s) : r.xs.pavedEdge(1, s), out = dirn == 0 ? -1.0 : 1.0;
+                    const double outerLat = edge + out * (kVergeWidth + 1.2);
+                    const double innerLat = edgeLat(r, dirn, 0, s) + edgeOut(dirn, 0) * (edgeShoulder(r, dirn, 0, s) + 1.2);
+                    const V2 t{q.n.y, -q.n.x}, n2 = dirn == 0 ? t * -1.0 : t;
+                    const V3 n{n2.x, n2.y, 0}, u{-n2.y, n2.x, 0};
+                    const double zLane = surfaceZ(r, s, laneMid), bottom = zLane + 5.5, zc = bottom + 0.5 * z.h;
+                    const V2 c2 = q.p + q.n * laneMid;
+                    // The truss: 1.6 m tall, 1 m deep, behind the sign; four chords, laced.
+                    constexpr double kTH = 0.8, kTD = 0.5, kBay = 1.6;
+                    const V2 back = n2 * -(kTD + 0.25);  // (its middle, from the sign's face)
+                    auto at = [&](double lat, double d, double h) {
+                        const V2 p = q.p + q.n * lat + back + n2 * d;
+                        return V3{p.x, p.y, zc + h};
+                    };
+                    for (double d : {-kTD, kTD})
+                        for (double h : {-kTH, kTH}) beam(B, at(outerLat, d, h), at(innerLat, d, h), 0.07, kSteel);
+                    const double span = std::abs(outerLat - innerLat), dir = innerLat > outerLat ? 1.0 : -1.0;
+                    const int bays = std::max(1, (int)std::lround(span / kBay));
+                    for (int b = 0; b < bays; ++b) {
+                        const double l0 = outerLat + dir * span * b / bays, l1 = outerLat + dir * span * (b + 1) / bays;
+                        for (double d : {-kTD, kTD}) {  // front and back faces: a zigzag
+                            beam(B, at(l0, d, b % 2 ? kTH : -kTH), at(l1, d, b % 2 ? -kTH : kTH), 0.035, kSteel);
+                            beam(B, at(l1, d, -kTH), at(l1, d, kTH), 0.035, kSteel);
+                        }
+                        beam(B, at(l0, -kTD, kTH), at(l1, kTD, kTH), 0.035, kSteel);  // (and across the top)
+                        beam(B, at(l1, -kTD, kTH), at(l1, kTD, kTH), 0.035, kSteel);
+                        beam(B, at(l1, -kTD, -kTH), at(l1, kTD, -kTH), 0.035, kSteel);
+                    }
+                    // Each end: two posts (front, back) on footings, up to the top chord, laced between.
+                    for (double lat : {outerLat, innerLat}) {
+                        const V2 base = q.p + q.n * lat + back;
+                        const double gz = std::min(ground(base), surfaceZ(r, s, lat)), top = zc + kTH + 0.1;
+                        beam(B, V3{base.x, base.y, gz - 0.8}, V3{base.x, base.y, gz + 0.3}, 0.75, col(160, 158, 150));
+                        for (double d : {-kTD, kTD}) {
+                            const V2 p = base + n2 * d;
+                            beam(B, V3{p.x, p.y, gz}, V3{p.x, p.y, top}, 0.12, kSteel);
+                        }
+                        const V2 pf = base + n2 * -kTD, pb = base + n2 * kTD;
+                        const int rungs = std::max(2, (int)std::lround((top - gz) / 1.2));
+                        for (int k2 = 0; k2 < rungs; ++k2) {
+                            const double z0 = gz + 0.4 + (top - gz - 0.4) * k2 / rungs, z1 = gz + 0.4 + (top - gz - 0.4) * (k2 + 1) / rungs;
+                            beam(B, V3{pf.x, pf.y, z1}, V3{pb.x, pb.y, z1}, 0.04, kSteel);
+                            beam(B, k2 % 2 ? V3{pf.x, pf.y, z0} : V3{pb.x, pb.y, z0}, k2 % 2 ? V3{pb.x, pb.y, z1} : V3{pf.x, pf.y, z1}, 0.03, kSteel);
+                        }
+                    }
+                    GuideOut go{panels, B, V3{c2.x, c2.y, zc}, u, n};
+                    go.draw(g, z);
+                    break;
+                }
+            }
+        }
     // Curves: their warning ahead, and chevrons round them. Two tight
     // curves one way then the other, less than 600 ft apart: one reverse
     // turn / curve sign ahead of the pair (the slower one's speed), each way.

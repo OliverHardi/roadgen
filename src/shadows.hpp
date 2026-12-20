@@ -45,6 +45,9 @@ public:
     void update(const double f[3], const double r[3], const double u[3], double fovY, double aspect, const float sun[3],
                 double camX, double camY, double camZ);
     bool active() const { return active_; }
+    // The maps were drawn over by something else (headlights.hpp): all drawn again when next active.
+    void invalidate() { valid_ = false; }
+    SDL_GPUTexture* texture() const { return tex_; }
     // Whether cascade k is drawn this frame (else its map from before is kept).
     bool due(int k) const { return due_[k]; }
     // One render pass per cascade into its layer (depth only, cleared).

@@ -14,7 +14,7 @@ layout(set = 1, binding = 0) uniform Frame {
 layout(set = 1, binding = 1) uniform Node {
     vec4 uNode;   // origin - camera (xy), size, layer
     vec4 uMorph;  // morph start, end, grid offset (xy) within the node
-    vec4 uGrid;   // mesh cells per node side
+    vec4 uGrid;   // mesh cells per node side, whether its tile has a grass mask (level 0)
 };
 layout(location = 0) out vec3 vRel;
 layout(location = 1) out vec3 vNormal;
@@ -25,6 +25,7 @@ layout(location = 5) out vec2 vWorld;   // world position modulo 4096 m (for the
 layout(location = 6) out vec2 vCanopy;  // the canopy: its woods' cover, how far it has risen (0..1, by distance)
 layout(location = 7) out vec3 vNodeUV;  // position across this node (0..1), its tile's layer (the fine cover, the slopes)
 layout(location = 8) out float vMorph;
+layout(location = 10) flat out float vMask;  // its tile has a grass mask (level 0: the road clearing, for the gravel)
 layout(location = 9) out float vBank;   // how high over the water nearby (m; the bank's grass edge)  // how far into its morph (0..1)
 
 const float TN = 32.0;  // height samples (cells) per node side
@@ -54,6 +55,7 @@ vec3 normalAt(vec2 t, int stride, float spt) {
 // The Earth's curvature: the ground falls away from the camera by d^2 / 2R (126 m at 40 km), times the Sky's curvature setting.
 #define kCurve (uCam.x)
 void main() {
+    vMask = uGrid.y;
     float N = uGrid.x;               // mesh cells per node side
     vec2 g = aGrid + uMorph.zw;      // mesh point
     float sp = uNode.z / N, spt = uNode.z / TN;

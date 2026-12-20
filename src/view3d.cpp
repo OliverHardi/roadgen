@@ -46,7 +46,7 @@ struct FrameU {
 struct NodeU {
     float node[4];   // origin - camera (x, y), size, layer
     float morph[4];  // morph start, end, grid offset x, y
-    float grid[4];   // mesh cells per node side, -, -, -
+    float grid[4];   // mesh cells per node side, its tile has a grass mask (level 0), -, -
 };
 constexpr int kMaxPortals = 16;
 struct FragU {
@@ -917,7 +917,8 @@ void buildGore(const Gore& g, const Terrain& T, Builder& B) {
 }
 
 void buildRoad(const Road& r, const Terrain& T, const Earthworks& ew, Builder& B, const Claims& claims, const Stamp& st,
-               const std::vector<Gore>& gores, const std::vector<SignLeg>& legs, std::vector<uint8_t>& signPanels, int lod) {
+               const std::vector<Gore>& gores, const std::vector<SignLeg>& legs, const std::vector<ExitSign>& exits, std::vector<uint8_t>& signPanels,
+               int lod) {
     if (r.pts.size() < 2) return;
     const std::vector<GoreSpan> spans = goreSpans(r, gores);
     const auto ranges = drawnRanges(r, claims);
@@ -925,9 +926,109 @@ void buildRoad(const Road& r, const Terrain& T, const Earthworks& ew, Builder& B
         buildRoadRange(r, T, B, s0, s1, spans, lod);
         buildAbutments(r, T, B, s0, s1, st);
     }
-    buildRoadSigns(r, T, ew, st, ranges, spans, gores, legs, B, signPanels, lod);
+    buildRoadSigns(r, T, ew, st, ranges, spans, gores, legs, exits, B, signPanels, lod);
     for (const Gore& g : gores)
         if (g.a == &r) buildGore(g, T, B);
+}
+
+// A freeway's exits as their guide signs show them (signs.hpp): every ramp
+// leaving a freeway, numbered by the mile along the freeway's main axis
+// (east or north: up; numbers from the coordinate, so they hold without
+// knowing where the freeway begins), "A" / "B" where two share a mile, and
+// where it goes: the road at its far end's junction (a highway: a US route,
+// a country road: a state route) both ways, or the freeway it joins (an
+// Interstate) the way it joins it. Route numbers come from the roads' keys.
+std::unordered_map<EdgeKey, std::vector<ExitSign>, EdgeKeyHash> freewayExits(const std::vector<View3D::RoadRef>& roads,
+                                                                                const std::vector<Intersection>& intersections) {
+    std::unordered_map<EdgeKey, const Road*, EdgeKeyHash> byKey;
+    for (const auto& rr : roads)
+        if (rr.road->finalized) byKey[rr.road->key] = rr.road;
+    auto find = [&](const EdgeKey& k) -> const Road* { auto it = byKey.find(k); return it == byKey.end() ? nullptr : it->second; };
+    auto word = [](V2 v) { return std::abs(v.x) > std::abs(v.y) ? (v.x > 0 ? "EAST" : "WEST") : (v.y > 0 ? "NORTH" : "SOUTH"); };
+    auto routeOf = [&](const Road& r) {
+        RouteMark m;
+        const uint64_t h = EdgeKeyHash{}(r.key) * 0x9E3779B97F4A7C15ull >> 20;
+        if (r.roadClass == kFreeway) {
+            const V2 ax = r.nodeB - r.nodeA;
+            m.kind = 0, m.number = std::abs(ax.y) > std::abs(ax.x) ? 5 + 2 * (int)(h % 45) : 10 + 2 * (int)(h % 45);
+        } else if (r.roadClass == kHighway) m.kind = 1, m.number = 1 + (int)(h % 99);
+        else m.kind = 2, m.number = 1 + (int)(h % 299);
+        return m;
+    };
+    // Each ramp's far end: the junction it ends at (an exit ramp's only inbound leg there).
+    std::unordered_map<EdgeKey, const Intersection*, EdgeKeyHash> endsAt;
+    for (const Intersection& ix : intersections)
+        for (const IxLegGeom& g : ix.legs)
+            if (g.oneWay == 1) endsAt[g.key] = &ix;
+    std::unordered_map<EdgeKey, std::vector<ExitSign>, EdgeKeyHash> out;
+    for (const auto& rr : roads) {
+        const Road& ramp = *rr.road;
+        if (!ramp.finalized || !ramp.isRamp || !ramp.branch[0].on) continue;
+        const Road* fw = find(ramp.branch[0].host);
+        if (!fw || fw->roadClass != kFreeway || fw->isRamp) continue;
+        ExitSign e;
+        e.side = ramp.branch[0].hostSide, e.tip = ramp.branch[0].tip, e.left = ramp.branch[0].hostEdge == 0;
+        const V2 at = fw->align.at(std::clamp(e.tip, 0.0, fw->align.length)).p, ax = fw->nodeB - fw->nodeA;
+        const double coord = std::abs(ax.x) >= std::abs(ax.y) ? at.x : at.y;
+        const long mile = (long)std::floor(coord / 1609.344);
+        e.number = std::to_string(((mile % 300) + 300) % 300 + 1);
+        if (ramp.branch[1].on) {  // onto another freeway
+            if (const Road* f2 = find(ramp.branch[1].host); f2 && f2->roadClass == kFreeway && f2 != fw) {
+                e.route = routeOf(*f2);
+                const Pose p = ramp.align.at(ramp.align.length);
+                e.route.dirs.push_back(word({std::cos(p.heading), std::sin(p.heading)}));
+            }
+        } else if (auto it = endsAt.find(ramp.key); it != endsAt.end()) {  // to a junction: the best road there
+            const Road* best = nullptr;
+            for (const IxLegGeom& g : it->second->legs)
+                if (const Road* r = find(g.key); r && !r->isRamp && r->roadClass != kFreeway && (!best || r->roadClass > best->roadClass)) best = r;
+            if (best) {
+                e.route = routeOf(*best);
+                std::vector<std::string> ws;
+                for (const IxLegGeom& g : it->second->legs)
+                    if (g.key == best->key) ws.push_back(word(g.dir));
+                std::sort(ws.begin(), ws.end(), [](const std::string& a, const std::string& b) {  // (north / east first)
+                    auto rank = [](const std::string& w) { return w == "NORTH" ? 0 : w == "SOUTH" ? 1 : w == "EAST" ? 2 : 3; };
+                    return rank(a) < rank(b);
+                });
+                ws.erase(std::unique(ws.begin(), ws.end()), ws.end());
+                e.route.dirs = ws;
+            }
+        }
+        out[fw->key].push_back(e);
+    }
+    // Two exits of a carriageway in one mile: A and B in the order its traffic meets them.
+    for (auto& [k, v] : out) {
+        std::sort(v.begin(), v.end(), [](const ExitSign& a, const ExitSign& b) {
+            return a.side != b.side ? a.side < b.side : (a.side == 0 ? a.tip < b.tip : a.tip > b.tip);
+        });
+        for (size_t i = 0; i < v.size();) {
+            size_t j = i + 1;
+            while (j < v.size() && v[j].side == v[i].side && v[j].number == v[i].number) ++j;
+            if (j - i > 1)
+                for (size_t q = i; q < j; ++q) v[q].number += (char)('A' + std::min<size_t>(q - i, 25));
+            i = j;
+        }
+    }
+    if (std::getenv("RG_SIGNS"))  // (debugging: the exits, where their gores start)
+        for (auto& [k, v] : out)
+            for (const ExitSign& e : v)
+                if (const Road* fw = find(k)) {
+                    const Pose p = fw->align.at(std::clamp(e.tip, 0.0, fw->align.length));
+                    std::printf("exit %s at %.0f %.0f (side %d, heading %.0f deg): route %d/%d", e.number.c_str(), p.p.x, p.p.y, e.side,
+                                (p.heading + (e.side ? M_PI : 0.0)) * 180.0 / M_PI, e.route.kind, e.route.number);
+                    for (const std::string& d : e.route.dirs) std::printf(" %s", d.c_str());
+                    // (cameras on its carriageway's lanes before its overhead and 1/2 mile signs, looking along it)
+                    for (double back : {180.0, 880.0}) {
+                        const double sc = std::clamp(e.tip + (e.side ? back : -back), 0.0, fw->align.length);
+                        const Pose c = fw->align.at(sc);
+                        const double lat = 0.5 * (edgeLat(*fw, e.side, 0, sc) + edgeLat(*fw, e.side, 1, sc));
+                        const V2 cp = c.p + V2{-std::sin(c.heading), std::cos(c.heading)} * lat;
+                        std::printf("  (%.0f m: --cam %.1f %.1f h %.0f 1)", back, cp.x, cp.y, (c.heading + (e.side ? M_PI : 0.0)) * 180.0 / M_PI);
+                    }
+                    std::printf("\n");
+                }
+    return out;
 }
 
 // A junction surface: the outline triangulated, every triangle subdivided
@@ -1067,9 +1168,72 @@ void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T
         const double L = dist(a, b);  // dashed: 0.6 on, 0.4 off
         for (double u = 0; u < L; u += 1.0) polyLine({lerp(a, b, u / L), lerp(a, b, std::min(1.0, (u + 0.6) / L))}, 0.3, 0.035, white);
     }
+    // On a deck (st.deck): the slab under the surface, its edge, a barrier
+    // along the pavement's edges (not across the mouths), and columns down
+    // to the ground, clear of the road carried through it (its own bridge
+    // holds that strip up).
+    if (st.deck) {
+        const uint32_t cSoffit = col(150, 150, 146), cEdge = col(178, 178, 172), cBarrier = col(198, 198, 192), cPier = col(172, 170, 162);
+        constexpr double kSlab = 1.1;
+        double area = 0;
+        for (size_t k = 0; k < ol.size(); ++k) area += cross(ol[k], ol[(k + 1) % ol.size()]);
+        const double og = area > 0 ? 1.0 : -1.0;
+        for (const auto& t : earClip(ol)) B.tri(P(ol[t[0]], -kSlab), P(ol[t[2]], -kSlab), P(ol[t[1]], -kSlab), cSoffit);
+        const std::array<std::array<double, 2>, 6> bar = {{{0.0, 0.0}, {0.0, 0.85}, {0.2, 0.85}, {0.27, 0.33}, {0.53, 0.075}, {0.55, 0.0}}};
+        for (size_t k = 0; k < ol.size(); ++k) {
+            const V2 a = ol[k], b = ol[(k + 1) % ol.size()];
+            const bool mouth = k < ix.painted.size() && !ix.painted[k];
+            B.quad(P(a, -kSlab), P(b, -kSlab), P(b, mouth ? -0.3 : 0.0), P(a, mouth ? -0.3 : 0.0), cEdge);
+            if (mouth) continue;
+            const V2 d = normalize(b - a), in = V2{-d.y, d.x} * og;  // (inward: left of a CCW outline)
+            for (size_t e = 0; e + 1 < bar.size(); ++e)
+                B.quad(P(a + in * bar[e][0], bar[e][1]), P(b + in * bar[e][0], bar[e][1]), P(b + in * bar[e + 1][0], bar[e + 1][1]),
+                       P(a + in * bar[e + 1][0], bar[e + 1][1]), e == 1 ? shade(cBarrier, 1.05) : cBarrier);
+        }
+        // Columns on a 14 m grid, 3 m in from the edge.
+        Box bx;
+        for (V2 p : ol) bx.add(p);
+        auto carried = [&](V2 p) {  // over the road that runs on through the junction (on its own bridge)
+            for (size_t i = 0; i < ix.legs.size(); ++i)
+                for (size_t j = i + 1; j < ix.legs.size(); ++j) {
+                    const IxLegGeom &g = ix.legs[i], &h = ix.legs[j];
+                    if (!(g.key == h.key)) continue;
+                    const double half = std::max({std::abs(g.edgeL), std::abs(g.edgeR), std::abs(h.edgeL), std::abs(h.edgeR)}) + 2.0;
+                    if (distToSegment(p, g.mouth, h.mouth) < half) return true;
+                }
+            return false;
+        };
+        for (double y = bx.lo.y + 7.0; y < bx.hi.y; y += 14.0)
+            for (double x = bx.lo.x + 7.0; x < bx.hi.x; x += 14.0) {
+                const V2 p{x, y};
+                bool in = false;
+                double dE = 1e30;
+                for (size_t i = 0, k = ol.size() - 1; i < ol.size(); k = i++) {
+                    if ((ol[i].y > p.y) != (ol[k].y > p.y) && p.x < (ol[k].x - ol[i].x) * (p.y - ol[i].y) / (ol[k].y - ol[i].y) + ol[i].x) in = !in;
+                    dE = std::min(dE, distToSegment(p, ol[k], ol[i]));
+                }
+                if (!in || dE < 3.0 || carried(p)) continue;
+                const double top = Z(p) - kSlab, g = T.height(p.x, p.y);
+                if (top - g < 2.0) continue;
+                constexpr int n = 10;
+                for (int q = 0; q < n; ++q) {
+                    const double a0 = 2 * M_PI * q / n, a1 = 2 * M_PI * (q + 1) / n, r = 0.75;
+                    const V2 u0{std::cos(a0) * r, std::sin(a0) * r}, u1{std::cos(a1) * r, std::sin(a1) * r};
+                    B.quad({p.x + u0.x, p.y + u0.y, g - 1.0}, {p.x + u1.x, p.y + u1.y, g - 1.0}, {p.x + u1.x, p.y + u1.y, top - 0.5},
+                           {p.x + u0.x, p.y + u0.y, top - 0.5}, cPier);
+                }
+                const double c = 1.3;  // its cap
+                const V2 cs[4] = {{-c, -c}, {c, -c}, {c, c}, {-c, c}};
+                for (int q = 0; q < 4; ++q) {
+                    const V2 a = p + cs[q], b = p + cs[(q + 1) % 4];
+                    B.quad({a.x, a.y, top - 0.6}, {b.x, b.y, top - 0.6}, {b.x, b.y, top}, {a.x, a.y, top}, cPier);
+                }
+                B.quad({p.x - c, p.y - c, top - 0.6}, {p.x + c, p.y - c, top - 0.6}, {p.x + c, p.y + c, top - 0.6}, {p.x - c, p.y + c, top - 0.6}, cPier);
+            }
+    }
     // Bridge legs: the abutment under the deck's end at the mouth, and wing
     // walls along the pad's edge near it (where the ground is walled off).
-    {
+    if (!st.deck) {
         const uint32_t cDark = col(150, 150, 145);
         double area = 0;
         for (size_t k = 0; k < ol.size(); ++k) area += cross(ol[k], ol[(k + 1) % ol.size()]);
@@ -1128,6 +1292,7 @@ void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T
             B.quad(P(q0, kApronTop), P(q1, kApronTop), P(q1, -0.3), P(q0, -0.3), concrete);        // its inner edge, into the ground
         }
     }
+    if (B.lamps) buildSignals(ix, st, B, *B.lamps);  // (the signals: signals.hpp)
 }
 
 const Road* lookupRoad(const EdgeKey& k, const void* ctx) {
@@ -1491,6 +1656,10 @@ bool View3D::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount
                          {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_USHORT2_NORM, 12},
                           {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_BYTE4_NORM, 16}},
                          colorFormat, samples, false, false, true);
+    lampPipe_ = pipeline(gpu, "lamp.vert", "lamp.frag", sizeof(LampVtx),
+                         {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_BYTE4_NORM, 12},
+                          {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 16}},
+                         colorFormat, samples);  // (without it: the signals stay dark)
     if (signPipe_ && !loadSignAtlas()) SDL_ReleaseGPUGraphicsPipeline(gpu.device(), signPipe_), signPipe_ = nullptr;  // (without them: no sign panels)
     if (!terrainPipe_ || !roadPipe_ || !waterPipe_) return false;
     if (shadows.init(gpu)) {
@@ -1591,6 +1760,7 @@ void View3D::shutdown() {
     if (terrainFastPipe_) SDL_ReleaseGPUGraphicsPipeline(d, terrainFastPipe_);
     if (terrainWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, terrainWirePipe_);
     if (roadPipe_) SDL_ReleaseGPUGraphicsPipeline(d, roadPipe_);
+    if (lampPipe_) SDL_ReleaseGPUGraphicsPipeline(d, lampPipe_);
     if (roadWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, roadWirePipe_);
     if (waterPipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterPipe_);
     if (waterWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterWirePipe_);
@@ -1649,7 +1819,7 @@ void View3D::reset(bool terrain) {
         for (int s = trees.slots() - 1; s >= 0; --s) treeFreeSlots_.push_back(s);
     }
     for (auto& [k, m] : meshes_)
-        gpu_->releaseBuffer(m.vb);
+        gpu_->releaseBuffer(m.vb), gpu_->releaseBuffer(m.lampVb);
     meshes_.clear();
     if (!stamps_.empty() || !sites_.empty()) {
         stamps_.clear();
@@ -1760,9 +1930,12 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
         windLines.update(cam.xy.x, cam.xy.y, cam.z, f, wdir, grass.p.wind, dt);
     }
     shadows.update(f, r, u, cam.fovY, aspect, sky.sun(), cam.xy.x, cam.xy.y, cam.z);
+    headlights.update(cam.yaw, shadows.active(), sky.sun()[2]);  // (their maps only while the sun's aren't: drawn into its texture)
+    if (headlights.shadowed()) shadows.invalidate();
     {
         const double none[3] = {0, 0, 0};
         trees.setShadows(shadows.binding(), sky.cloudShadow(), shadows.active() ? shadows.sweep() : none, shadows.active() ? shadows.reach() : 0.0);
+        trees.setNearList(headlights.shadowed() ? headlights.p.range + 10.0f : 0.0f);  // (+ a crown's width)
     }
     double planes[6][4];
     for (int k = 0; k < 4; ++k) {
@@ -1879,7 +2052,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
             if (d.gen != stampGen_) continue;
             --polesInflight_;
             auto it = roadLods_.find(d.key);
-            if (it != roadLods_.end() && it->second.poleJob == d.sig) it->second.poles = std::move(d.poles), it->second.poleSig = d.sig;
+            if (it != roadLods_.end() && it->second.poleJob == d.sig) it->second.poles = std::move(d.poles), it->second.fences = std::move(d.fences), it->second.poleSig = d.sig;
         }
     }
     {  // the set of roads (for each utility line's near roads)
@@ -1909,10 +2082,11 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 });
             }
             if (ready && canBuild()) {
-                std::vector<uint8_t> data;
+                std::vector<uint8_t> data, lamps;
                 m.ox = bounds.lo.x;
                 m.oy = bounds.lo.y;
                 Builder B{data, m.ox, m.oy};
+                B.lamps = &lamps;
                 std::shared_ptr<Stamp> st = std::move(jt->second.st);
                 stampJobs_.erase(jt);
                 build(B, *st);
@@ -1922,6 +2096,13 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 if (m.count) {
                     m.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
                     gpu_->uploadBuffer(m.vb, data.data(), (uint32_t)data.size());
+                }
+                gpu_->releaseBuffer(m.lampVb);
+                m.lampVb = nullptr;
+                m.lampCount = (uint32_t)(lamps.size() / sizeof(LampVtx));
+                if (m.lampCount) {
+                    m.lampVb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)lamps.size());
+                    gpu_->uploadBuffer(m.lampVb, lamps.data(), (uint32_t)lamps.size());
                 }
                 setStamp(key, std::move(st));
                 m.bridgeTris = (uint32_t)(B.bridgeVerts / 3);
@@ -2044,12 +2225,19 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                                     ix.control == kCtlSignals ? "signals" : ix.family == kIxRoundabout ? "roundabout" : "exit ramp end");
         }
     }
+    {
+        const uint64_t h = hashCombine(goresSig_, signLegsSig_ ^ (uint64_t)roads.size() * 0x9E37);
+        if (h != exitsSig_) exitsSig_ = h, exits_ = freewayExits(roads, intersections);
+    }
     static const std::vector<SignLeg> noLegs;
+    static const std::vector<ExitSign> noExits;
     for (const RoadRef& rr : roads) {
         const Road& rd = *rr.road;
         if (!rd.finalized || rd.pts.size() < 2 || rd.roadZ.size() != rd.pts.size()) continue;
         auto sit = signLegs_.find(rd.key);
         const std::vector<SignLeg>& legs = sit == signLegs_.end() ? noLegs : sit->second;
+        auto xit = exits_.find(rd.key);
+        const std::vector<ExitSign>& exits = xit == exits_.end() ? noExits : xit->second;
         double zmin = 1e30, zmax = -1e30;
         for (float z : rd.roadZ) { zmin = std::min(zmin, (double)z); zmax = std::max(zmax, (double)z); }
         auto cit = claims.find(rd.key);
@@ -2062,6 +2250,11 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
             for (const Gore& g : gores_)
                 if (g.a == &rd || g.b == &rd)
                     h = hashCombine(h, hashCombine((uint64_t)std::llround(g.b0 * 100 + g.b1), (uint64_t)std::llround(g.aEnd * 100 + g.aTip)));
+            for (const ExitSign& e : exits) {
+                h = hashCombine(h, (uint64_t)std::llround(e.tip * 100) + e.side * 3 + e.route.kind * 17 + e.route.number * 101);
+                for (char c : e.number) h = hashCombine(h, (uint64_t)c);
+                for (const std::string& d : e.route.dirs) h = hashCombine(h, (uint64_t)d[0]);
+            }
             return h;
         };
         [&] {
@@ -2090,8 +2283,9 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
             }
             // Its utility line (on the workers, once the stamp is in).
             const int pk = std::getenv("RG_NOPOLES") ? kNoPoles : poleKind(rd);  // (RG_NOPOLES: none, for timing)
+            const bool fk = !std::getenv("RG_NOPOLES") && fenceRoad(rd);  // fences: planned in the same job
             uint64_t ps = 0;
-            if (pk != kNoPoles && L.stampSig == s) {
+            if ((pk != kNoPoles || fk) && L.stampSig == s) {
                 const Box nb = rd.bounds.expanded(150);
                 if (L.nearVer != roadsVer_) {
                     uint64_t h = 0x7E4A;
@@ -2111,14 +2305,15 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                     ++polesInflight_;
                     workers.submit([this, key = rr.key, ps, gen = stampGen_, rdc = std::make_shared<const Road>(rd), st = std::shared_ptr<const Stamp>(L.st),
                                     T = T, ew = earthworks, cl = cl, near = std::move(near)] {
-                        PoleDone d{key, gen, ps, std::make_shared<const std::vector<PoleLine>>(planPoles(*rdc, *st, T, ew, cl, near))};
+                        PoleDone d{key, gen, ps, std::make_shared<const std::vector<PoleLine>>(planPoles(*rdc, *st, T, ew, cl, near)),
+                                   std::make_shared<const std::vector<FenceRun>>(planFences(*rdc, *st, T, ew, cl, near))};
                         std::lock_guard lk(mx_);
                         poleDone_.push_back(std::move(d));
                     });
                 }
             }
-            const bool polesReady = pk == kNoPoles || (ps != 0 && L.poleSig == ps && L.poles);
-            const uint64_t ms = pk == kNoPoles ? s : ps;  // what its meshes are built from
+            const bool polesReady = (pk == kNoPoles && !fk) || (ps != 0 && L.poleSig == ps && L.poles);
+            const uint64_t ms = pk == kNoPoles && !fk ? s : ps;  // what its meshes are built from
             constexpr double C = kRoadCell;
             auto lodAt = [&](double d2) { return d2 < 500.0 * 500.0 ? 0 : d2 < 2000.0 * 2000.0 ? 1 : 2; };
             auto cellD2 = [&](uint64_t ck) {
@@ -2187,11 +2382,12 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 if (L.stampSig != s || !polesReady || !canBuild()) { ++meshesWanted_; continue; }
                 std::vector<uint8_t> data, wires, panels;
                 Builder B{data, rb.lo.x, rb.lo.y};
-                buildRoad(rd, T, earthworks, B, cl, *L.st, gores_, legs, panels, lod);
+                buildRoad(rd, T, earthworks, B, cl, *L.st, gores_, legs, exits, panels, lod);
                 if (pk != kNoPoles) {
                     buildPoles(*L.poles, B, lod);
                     buildWires(*L.poles, wires, B.ox, B.oy, lod);
                 }
+                if (fk && L.fences) buildFences(*L.fences, B, lod);
                 cutIntoCells(data, 16, 48, B.ox, B.oy, [&](uint64_t ck) { return meshKey(lod, ck); }, L.cells[lod], 0);
                 cutIntoCells(wires, sizeof(WireVtx), 6 * sizeof(WireVtx), B.ox, B.oy, [&](uint64_t ck) { return wireKey(lod, ck); }, L.wcells[lod], 1);
                 cutIntoCells(panels, sizeof(SignVtx), 3 * sizeof(SignVtx), B.ox, B.oy, [&](uint64_t ck) { return signKey(lod, ck); }, L.scells[lod], 2);
@@ -2271,7 +2467,9 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
             if (d2 > rd2) continue;
             static const char* forced = std::getenv("RG_BRIDGELOD");  // (testing: one detail everywhere)
             const int want = forced ? std::atoi(forced) : d2 < 350.0 * 350.0 ? 0 : d2 < 1200.0 * 1200.0 ? 1 : 2;
-            const uint64_t base = hashCombine(hashCombine(rr.key, 0xB21D6Eull + b.i0), (uint64_t)std::llround(w0 * 10)), s = hashCombine(rdSig, b.i1);
+            uint64_t clSig = b.i1;
+            for (auto [ca, cb] : cl) clSig = hashCombine(clSig, (uint64_t)std::llround(ca * 10) * 31 + (uint64_t)std::llround(cb * 10));
+            const uint64_t base = hashCombine(hashCombine(rr.key, 0xB21D6Eull + b.i0), (uint64_t)std::llround(w0 * 10)), s = hashCombine(rdSig, clSig);
             auto keyOf = [&](int lod) { return hashCombine(base, (uint64_t)lod + 1); };
             Mesh& m = meshes_[keyOf(want)];
             m.lastSeen = frame_;
@@ -2280,7 +2478,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 std::vector<uint8_t> data;
                 m.ox = bb.lo.x, m.oy = bb.lo.y;
                 Builder B{data, m.ox, m.oy};
-                buildBridge(rd, T, B, b, want, goreSpans(rd, gores_), w0, w1);
+                buildBridge(rd, T, B, b, want, goreSpans(rd, gores_), w0, w1, &cl);
                 gpu_->releaseBuffer(m.vb);
                 m.vb = nullptr;
                 m.count = (uint32_t)(data.size() / 16);
@@ -2312,6 +2510,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
         if (ix.outline.empty()) continue;
         Box b;
         for (V2 p : ix.outline) b.add(p);
+        if (ix.control == kCtlSignals) b = b.expanded(15.0);  // (its signals' poles stand round it)
         // The pad follows its legs, so it changes when they do.
         auto sig = [&] {
             uint64_t h = hashCombine(ix.outline.size() + 1, ix.legs.size());
@@ -2333,7 +2532,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                          return makeStamp(ix, T, ew, lookupRoad, &m);
                      };
                  },
-                 b, ix.z - 3, ix.z + 3);
+                 b, ix.z - 3, ix.z + (ix.control == kCtlSignals ? 10 : 3));
     }
     if (stampsDirty_ && (meshesWanted_ == 0 || frame_ - lastPlan_ > 120)) {
         static const bool off = std::getenv("RG_NO_SITES") != nullptr;  // debugging: stamps only
@@ -2550,7 +2749,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
         it = it->second.lastSeen + 600 < frame_ ? roadLods_.erase(it) : std::next(it);
     for (auto it = meshes_.begin(); it != meshes_.end();) {
         if (it->second.lastSeen + 600 < frame_) {
-            gpu_->releaseBuffer(it->second.vb);
+            gpu_->releaseBuffer(it->second.vb), gpu_->releaseBuffer(it->second.lampVb);
             it = meshes_.erase(it);
         } else {
             ++it;
@@ -2754,7 +2953,8 @@ void View3D::prepare(SDL_GPUCommandBuffer*& cmd) {
     trees.generate(cmd, t);
     mark("trees: compute");
     renderShadows(cmd);
-    mark("shadows: 3 cascades");
+    renderHeadlightShadows(cmd);
+    mark("shadows: the sun's 3 cascades (or the headlights' 2)");
     sky.profMark = profMark;
     sky.jitter[0] = temporal ? jitter[0] : 0.0f, sky.jitter[1] = temporal ? jitter[1] : 0.0f;
     sky.prepare(cmd, skyF_, skyR_, skyU_, cam.xy.x, cam.xy.y, cam.z, viewPixelsH * aspect_, viewPixelsH);
@@ -2762,6 +2962,36 @@ void View3D::prepare(SDL_GPUCommandBuffer*& cmd) {
 
 void View3D::renderShadows(SDL_GPUCommandBuffer* cmd) {
     if (!shadows.active() || !terrainShadowPipe_ || wireframe) return;
+    for (int k = 0; k < Shadows::kCascades; ++k) {
+        if (!shadows.due(k)) continue;  // (its map from before, kept)
+        SDL_GPURenderPass* pass = shadows.begin(cmd, k);
+        if (!pass) continue;
+        drawCasters(cmd, pass, shadows.viewProj(k),
+                    [&](double x0, double y0, double z0, double x1, double y1, double z1) { return shadows.overlaps(k, x0, y0, z0, x1, y1, z1); },
+                    shadows.p.distance > trees.p.slice8Dist, false, 0.0f);
+        SDL_EndGPURenderPass(pass);
+    }
+}
+
+// The headlights' two maps, into the sun's texture's first two layers (only
+// while the sun's maps aren't in use: Headlights::update).
+void View3D::renderHeadlightShadows(SDL_GPUCommandBuffer* cmd) {
+    if (!headlights.shadowed() || !terrainShadowPipe_ || wireframe || !shadows.texture()) return;
+    auto in = [&](double x0, double y0, double z0, double x1, double y1, double z1) { return headlights.overlaps(x0, y0, z0, x1, y1, z1); };
+    SDL_GPURenderPass* pass = headlights.begin(cmd, shadows.texture());
+    if (!pass) return;
+    for (int k = 0; k < Headlights::kLamps; ++k) {
+        headlights.viewport(pass, k);
+        drawCasters(cmd, pass, headlights.viewProj(k), in, false, true, headlights.p.range + 10.0f);  // (+ a crown's width)
+    }
+    SDL_EndGPURenderPass(pass);
+}
+
+// The shadow casters into a depth-only pass: the ground (the nodes the view
+// selected), roads, bridges, signs, trees; those whose box `overlaps` the map's view.
+void View3D::drawCasters(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float viewProj[16],
+                         const std::function<bool(double, double, double, double, double, double)>& overlaps, bool twoPlanes, bool faceCamera,
+                         float reach) {
     FrameU fu{};
     fu.cam[0] = (float)gCurveK;
     fu.cam[2] = (float)cam.z;
@@ -2769,67 +2999,68 @@ void View3D::renderShadows(SDL_GPUCommandBuffer* cmd) {
     detailParams(fu.detail);
     trees.canopyShape(fu.canopy);
     const SDL_GPUTextureSamplerBinding terrainTex[2] = {{heights_, nearest_}, {canopy_, nearest_}};
-    auto meshBox = [&](const Mesh& m, int k) {
-        return shadows.overlaps(k, m.bounds.lo.x - cam.xy.x, m.bounds.lo.y - cam.xy.y, m.zmin - 60 - cam.z, m.bounds.hi.x - cam.xy.x,
-                                m.bounds.hi.y - cam.xy.y, m.zmax + 5 - cam.z);
+    auto meshBox = [&](const Mesh& m) {
+        return overlaps(m.bounds.lo.x - cam.xy.x, m.bounds.lo.y - cam.xy.y, m.zmin - 60 - cam.z, m.bounds.hi.x - cam.xy.x, m.bounds.hi.y - cam.xy.y,
+                        m.zmax + 5 - cam.z);
     };
-    for (int k = 0; k < Shadows::kCascades; ++k) {
-        if (!shadows.due(k)) continue;  // (its map from before, kept)
-        SDL_GPURenderPass* pass = shadows.begin(cmd, k);
-        if (!pass) continue;
-        std::memcpy(fu.viewProj, shadows.viewProj(k), sizeof(fu.viewProj));
-        SDL_PushGPUVertexUniformData(cmd, 0, &fu, sizeof(fu));
-        // The ground (the nodes the view selected, those in this cascade).
-        SDL_BindGPUGraphicsPipeline(pass, terrainShadowPipe_);
-        SDL_BindGPUVertexSamplers(pass, 0, terrainTex, 2);
-        const SDL_GPUBuffer* bound = nullptr;
-        for (const NodeDraw& nd : nodes_) {
-            const Tile* t = tile(nd.key.level, nd.key.x, nd.key.y);
-            const double z0 = (t ? t->zmin : -100.0) - cam.z, z1 = (t ? t->zmax : 3000.0) - cam.z;
-            if (!shadows.overlaps(k, nd.ox - cam.xy.x, nd.oy - cam.xy.y, z0 - 200, nd.ox + nd.size - cam.xy.x, nd.oy + nd.size - cam.xy.y, z1))
-                continue;
-            const bool whole = nd.quadrant < 0;
-            SDL_GPUBuffer *VB = whole ? halfVB_ : quarterVB_, *IB = whole ? halfIB_ : quarterIB_;
-            if (bound != VB) {
-                SDL_GPUBufferBinding vb{VB, 0};
-                SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
-                SDL_GPUBufferBinding ib{IB, 0};
-                SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_16BIT);
-                bound = VB;
-            }
-            const double R = range(nd.level);
-            NodeU nu{};
-            nu.node[0] = (float)(nd.ox - cam.xy.x), nu.node[1] = (float)(nd.oy - cam.xy.y), nu.node[2] = (float)nd.size, nu.node[3] = (float)nd.layer;
-            nu.morph[0] = (float)(R * kMorphStart), nu.morph[1] = (float)R;
-            nu.morph[2] = whole ? 0.0f : (float)((nd.quadrant & 1) * kGrid / 2);
-            nu.morph[3] = whole ? 0.0f : (float)((nd.quadrant >> 1) * kGrid / 2);
-            nu.grid[0] = (float)kGrid;
-            SDL_PushGPUVertexUniformData(cmd, 1, &nu, sizeof(nu));
-            SDL_DrawGPUIndexedPrimitives(pass, whole ? halfIndices_ : quarterIndices_, 1, 0, 0, 0);
+    std::memcpy(fu.viewProj, viewProj, sizeof(fu.viewProj));
+    SDL_PushGPUVertexUniformData(cmd, 0, &fu, sizeof(fu));
+    // The ground (the nodes the view selected, those in this map).
+    SDL_BindGPUGraphicsPipeline(pass, terrainShadowPipe_);
+    SDL_BindGPUVertexSamplers(pass, 0, terrainTex, 2);
+    const SDL_GPUBuffer* bound = nullptr;
+    for (const NodeDraw& nd : nodes_) {
+        const Tile* t = findTile(nd.key);
+        const double z0 = (t ? t->zmin : -100.0) - cam.z, z1 = (t ? t->zmax : 3000.0) - cam.z;
+        if (!overlaps(nd.ox - cam.xy.x, nd.oy - cam.xy.y, z0 - 200, nd.ox + nd.size - cam.xy.x, nd.oy + nd.size - cam.xy.y, z1)) continue;
+        const bool whole = nd.quadrant < 0;
+        SDL_GPUBuffer *VB = whole ? halfVB_ : quarterVB_, *IB = whole ? halfIB_ : quarterIB_;
+        if (bound != VB) {
+            SDL_GPUBufferBinding vb{VB, 0};
+            SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+            SDL_GPUBufferBinding ib{IB, 0};
+            SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+            bound = VB;
         }
-        // Roads, bridges, then the signs.
-        for (int pass2 = 0; pass2 < 2; ++pass2) {
-            SDL_GPUGraphicsPipeline* pipe = pass2 ? signShadowPipe_ : roadShadowPipe_;
-            if (!pipe) continue;
-            SDL_BindGPUGraphicsPipeline(pass, pipe);
-            for (const Mesh* m : pass2 ? signList_ : drawList_) {
-                if (!meshBox(*m, k)) continue;
-                ObjU ou{{(float)(m->ox - cam.xy.x), (float)(m->oy - cam.xy.y), (float)(-cam.z), 0}};
-                SDL_PushGPUVertexUniformData(cmd, 1, &ou, sizeof(ou));
-                SDL_GPUBufferBinding vb{m->vb, 0};
-                SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
-                SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
-            }
-        }
-        trees.drawShadow(cmd, pass, shadows.viewProj(k), shadows.p.distance > trees.p.slice8Dist);
-        SDL_EndGPURenderPass(pass);
+        const double R = range(nd.level);
+        NodeU nu{};
+        nu.node[0] = (float)(nd.ox - cam.xy.x), nu.node[1] = (float)(nd.oy - cam.xy.y), nu.node[2] = (float)nd.size, nu.node[3] = (float)nd.layer;
+        nu.morph[0] = (float)(R * kMorphStart), nu.morph[1] = (float)R;
+        nu.morph[2] = whole ? 0.0f : (float)((nd.quadrant & 1) * kGrid / 2);
+        nu.morph[3] = whole ? 0.0f : (float)((nd.quadrant >> 1) * kGrid / 2);
+        nu.grid[0] = (float)kGrid;
+        SDL_PushGPUVertexUniformData(cmd, 1, &nu, sizeof(nu));
+        SDL_DrawGPUIndexedPrimitives(pass, whole ? halfIndices_ : quarterIndices_, 1, 0, 0, 0);
     }
+    // Roads, bridges, then the signs.
+    for (int pass2 = 0; pass2 < 2; ++pass2) {
+        SDL_GPUGraphicsPipeline* pipe = pass2 ? signShadowPipe_ : roadShadowPipe_;
+        if (!pipe) continue;
+        SDL_BindGPUGraphicsPipeline(pass, pipe);
+        for (const Mesh* m : pass2 ? signList_ : drawList_) {
+            if (!meshBox(*m)) continue;
+            ObjU ou{{(float)(m->ox - cam.xy.x), (float)(m->oy - cam.xy.y), (float)(-cam.z), 0}};
+            SDL_PushGPUVertexUniformData(cmd, 1, &ou, sizeof(ou));
+            SDL_GPUBufferBinding vb{m->vb, 0};
+            SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+            SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
+        }
+    }
+    trees.drawShadow(cmd, pass, viewProj, twoPlanes, faceCamera, reach);
 }
 
 void View3D::fillLit(Shadows::U& u) const {
     shadows.fill(u);
     sky.cloudShadowParams(u.cloud, cam.xy.x, cam.xy.y, cam.z);
     u.jit[0] = temporal ? 1.0f : 0.0f, u.jit[1] = (float)(frame_ % 1024);
+}
+
+void View3D::pushLit(SDL_GPUCommandBuffer* cmd) const {
+    struct { SkyLight s; Shadows::U sh; Headlights::U hl; } lu;
+    lu.s = sky.light();
+    fillLit(lu.sh);
+    headlights.fill(lu.hl);
+    SDL_PushGPUFragmentUniformData(cmd, 1, &lu, sizeof(lu));
 }
 
 void View3D::renderRays(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* hdr, uint32_t w, uint32_t h) {
@@ -2879,12 +3110,7 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
     fu.detail[2] = (float)(2.0 * std::tan(0.5 * cam.fovY) / std::max(1.0, viewPixelsH));  // (the wires: m a pixel covers per m away)
     FragU fr{};
     for (int k = 0; k < 3; ++k) fr.sun[k] = sky.sun()[k], fr.fogColor[k] = sky.fog()[k];
-    {  // (every lit shader's slot 1, for the whole pass: the sky's light, the shadows)
-        struct { SkyLight s; Shadows::U sh; } lu;
-        lu.s = sky.light();
-        fillLit(lu.sh);
-        SDL_PushGPUFragmentUniformData(cmd, 1, &lu, sizeof(lu));
-    }
+    pushLit(cmd);  // (every lit shader's slot 1, for the whole pass)
     const SDL_GPUTextureSamplerBinding shadowMaps[2] = {shadows.binding(), sky.cloudShadow()};  // (the clouds' after the sun's, in every lit shader)
     const SDL_GPUTextureSamplerBinding& shadowMap = shadowMaps[0];
     fr.ground[0] = groundTexture && grassDiff_ ? 1.0f : 0.0f;
@@ -2984,6 +3210,7 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
             nu.morph[2] = whole ? 0.0f : (float)((nd.quadrant & 1) * cells / 2);
             nu.morph[3] = whole ? 0.0f : (float)((nd.quadrant >> 1) * cells / 2);
             nu.grid[0] = (float)cells;
+            nu.grid[1] = nd.level == 0 && grass.masks() ? 1.0f : 0.0f;  // (the tile's grass mask: the road clearing, for the gravel)
             SDL_PushGPUVertexUniformData(cmd, 1, &nu, sizeof(nu));
             SDL_DrawGPUIndexedPrimitives(pass, whole ? wholeN : halfN, 1, 0, 0, 0);
             ++drawn;
@@ -3003,16 +3230,14 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
         }
     };
     const SDL_GPUTextureSamplerBinding coverTex[4] = {{cover_, clampLinear_}, {slope_, clampLinear_}, {canopyCol_, repeat_}, {canopyNrm_, repeat_}};
+    const SDL_GPUTextureSamplerBinding maskTex{grass.masks() ? grass.masks() : cover_, clampLinear_};  // (binding 9)
     // (--profile: the pass ended and begun again between the things in it; the frame's uniforms pushed again)
     auto split = [&](const char* n) {
         if (!profSplit) return;
         pass = profSplit(cmd, n);
         SDL_PushGPUVertexUniformData(cmd, 0, &fu, sizeof(fu));
         SDL_PushGPUFragmentUniformData(cmd, 0, &fr, sizeof(fr));
-        struct { SkyLight s; Shadows::U sh; } lu;
-        lu.s = sky.light();
-        fillLit(lu.sh);
-        SDL_PushGPUFragmentUniformData(cmd, 1, &lu, sizeof(lu));
+        pushLit(cmd);
     };
     split("(opaque: cleared, stored)");
     split("(opaque: an empty split: each opaque line's overhead)");
@@ -3021,17 +3246,20 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
         bindGround();
         SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 4);
         SDL_BindGPUFragmentSamplers(pass, 7, shadowMaps, 2);
+        SDL_BindGPUFragmentSamplers(pass, 9, &maskTex, 1);
         drawNodes(false, fineG, coarseG);
     } else {
         SDL_BindGPUGraphicsPipeline(pass, terrainFastPipe_);
         bindGround();
         SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 4);
         SDL_BindGPUFragmentSamplers(pass, 7, shadowMaps, 2);
+        SDL_BindGPUFragmentSamplers(pass, 9, &maskTex, 1);
         drawNodes(false, fineG, coarseG, 0);
         SDL_BindGPUGraphicsPipeline(pass, terrainPipe_);
         bindGround();
         SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 4);
         SDL_BindGPUFragmentSamplers(pass, 7, shadowMaps, 2);
+        SDL_BindGPUFragmentSamplers(pass, 9, &maskTex, 1);
         drawNodes(false, fineG, coarseG, 1);
     }
 
@@ -3045,6 +3273,26 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
         SDL_GPUBufferBinding vb{m->vb, 0};
         SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
         SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
+    }
+    // The signals' lit lenses (which are lit: lamp.vert, from the time).
+    if (lampPipe_ && signals.on && !wireframe) {
+        bool bound = false;
+        for (const Mesh* m : drawList_) {
+            if (!m->lampCount) continue;
+            if (!bound) {
+                SDL_BindGPUGraphicsPipeline(pass, lampPipe_);
+                const double cyc = std::max(1.0, signals.cycle());
+                const float lu[8] = {(float)std::fmod((double)SDL_GetTicks() / 1000.0 + signals.timeShift, cyc), (float)cyc, signals.greenMajor,
+                                     signals.greenMinor, signals.amber, signals.allRed, signals.intensity, signals.minPixels};
+                SDL_PushGPUVertexUniformData(cmd, 2, lu, sizeof(lu));
+                bound = true;
+            }
+            ObjU ou{{(float)(m->ox - cam.xy.x), (float)(m->oy - cam.xy.y), (float)(-cam.z), 0}};
+            SDL_PushGPUVertexUniformData(cmd, 1, &ou, sizeof(ou));
+            SDL_GPUBufferBinding vb{m->lampVb, 0};
+            SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+            SDL_DrawGPUPrimitives(pass, m->lampCount, 1, 0, 0);
+        }
     }
     // Sign panels: cut out of their pictures (alpha to coverage).
     if (signPipe_ && !signList_.empty()) {
@@ -3080,10 +3328,7 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
     auto pushFrame = [&] {
         SDL_PushGPUVertexUniformData(cmd, 0, &fu, sizeof(fu));
         SDL_PushGPUFragmentUniformData(cmd, 0, &fr, sizeof(fr));
-        struct { SkyLight s; Shadows::U sh; } lu;
-        lu.s = sky.light();
-        fillLit(lu.sh);
-        SDL_PushGPUFragmentUniformData(cmd, 1, &lu, sizeof(lu));
+        pushLit(cmd);
     };
     Water::U wu;
     {

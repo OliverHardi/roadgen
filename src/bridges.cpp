@@ -86,6 +86,29 @@ struct Ctx {
         const V2 q = p(s, l);
         return std::max(T.height(q.x, q.y), T.water(q.x, q.y));
     }
+    // Stretches a junction surface covers (its deck there: no parapets or barriers of the bridge's own).
+    const std::vector<std::pair<double, double>>* claims = nullptr;
+    bool claimed(double s) const {
+        if (claims)
+            for (auto [a, b] : *claims)
+                if (s > a && s < b) return true;
+        return false;
+    }
+    // s0..s1 less the claimed stretches.
+    std::vector<std::pair<double, double>> open(double s0, double s1) const {
+        std::vector<std::pair<double, double>> v{{s0, s1}};
+        if (!claims) return v;
+        for (auto [a, b] : *claims) {
+            std::vector<std::pair<double, double>> n;
+            for (auto [x, y] : v) {
+                if (b <= x || a >= y) { n.push_back({x, y}); continue; }
+                if (a > x + 0.5) n.push_back({x, a});
+                if (b < y - 0.5) n.push_back({b, y});
+            }
+            v.swap(n);
+        }
+        return v;
+    }
 };
 
 // A face in (u, z), u0 to u1, from bot(u) up to top(u), placed by at(u, z),
@@ -681,79 +704,82 @@ void archBridge(const Ctx& C, const BridgeRun& br, bool stone) {
 
     // String course, then the parapet: coursed stone under a coping, or a
     // concrete balustrade; a pier at each end.
-    const std::vector<double> ss = deckStations(C, br.sA, br.sB, std::max(lat(-1, 0.5 * (br.sA + br.sB)), lat(1, 0.5 * (br.sA + br.sB))) + 0.2);
-    for (int sd : {-1, 1}) {
-        auto D = [&](double s, double l) { return C.deck(s, sd * l); };
-        for (size_t k = 0; k + 1 < ss.size(); ++k) {
-            const double a = ss[k], b = ss[k + 1], la = lat(sd, a), lb = lat(sd, b);
-            const double ta = D(a, la) - 0.35, tb = D(b, lb) - 0.35;
-            auto Q = [&](double s, double l, double z) { return C.W(s, sd * l, z); };
-            B.quad(Q(a, la, ta), Q(b, lb, tb), Q(b, lb + 0.13, tb), Q(a, la + 0.13, ta), shade(lk.string, 0.9));
-            B.quad(Q(a, la + 0.13, ta), Q(b, lb + 0.13, tb), Q(b, lb + 0.13, tb + 0.3), Q(a, la + 0.13, ta + 0.3), lk.string);
-            B.quad(Q(a, la + 0.13, ta + 0.3), Q(b, lb + 0.13, tb + 0.3), Q(b, lb, tb + 0.3), Q(a, la, ta + 0.3), lk.string);
-        }
-        const double in = 0.15;  // the parapet's inner face, in from the paved edge
-        auto pin = [&](double s) { return C.edge(sd, s) - in; };
-        if (stone) {
-            const double hP = 0.95;
-            face(B, [&](double u, double z) { return C.W(u, sd * lat(sd, u), z); }, br.sA, br.sB, [&](double s) { return D(s, lat(sd, s)) - 0.05; },
-                 [&](double s) { return D(s, lat(sd, s)) + hP; }, lk.wall);
-            face(B, [&](double u, double z) { return C.W(u, sd * pin(u), z); }, br.sA, br.sB, [&](double s) { return D(s, pin(s)); },
-                 [&](double s) { return D(s, pin(s)) + hP; }, lk.wall);
-            // Coping, a little proud both sides.
+    // (Only off a junction's surface: it has its own railings.)
+    for (auto [pa, pb] : C.open(br.sA, br.sB)) {
+        const std::vector<double> ss = deckStations(C, pa, pb, std::max(lat(-1, 0.5 * (pa + pb)), lat(1, 0.5 * (pa + pb))) + 0.2);
+        for (int sd : {-1, 1}) {
+            auto D = [&](double s, double l) { return C.deck(s, sd * l); };
             for (size_t k = 0; k + 1 < ss.size(); ++k) {
-                const double a = ss[k], b = ss[k + 1];
-                const uint32_t c = lk.coping;
-                const double ia = pin(a) - 0.06, ib = pin(b) - 0.06, oa = lat(sd, a) + 0.07, ob = lat(sd, b) + 0.07;
-                const double za = D(a, lat(sd, a)) + hP, zb = D(b, lat(sd, b)) + hP;
+                const double a = ss[k], b = ss[k + 1], la = lat(sd, a), lb = lat(sd, b);
+                const double ta = D(a, la) - 0.35, tb = D(b, lb) - 0.35;
                 auto Q = [&](double s, double l, double z) { return C.W(s, sd * l, z); };
-                B.quad(Q(a, ia, za + 0.17), Q(b, ib, zb + 0.17), Q(b, ob, zb + 0.17), Q(a, oa, za + 0.17), c);
-                B.quad(Q(a, oa, za), Q(b, ob, zb), Q(b, ob, zb + 0.17), Q(a, oa, za + 0.17), c);
-                B.quad(Q(a, ia, za), Q(b, ib, zb), Q(b, ib, zb + 0.17), Q(a, ia, za + 0.17), c);
-                B.quad(Q(a, ia, za), Q(b, ib, zb), Q(b, ob, zb), Q(a, oa, za), shade(c, 0.85));
-                if (k == 0) B.quad(Q(a, ia, za), Q(a, oa, za), Q(a, oa, za + 0.17), Q(a, ia, za + 0.17), c);
-                if (k + 2 == ss.size()) B.quad(Q(b, ib, zb), Q(b, ob, zb), Q(b, ob, zb + 0.17), Q(b, ib, zb + 0.17), c);
+                B.quad(Q(a, la, ta), Q(b, lb, tb), Q(b, lb + 0.13, tb), Q(a, la + 0.13, ta), shade(lk.string, 0.9));
+                B.quad(Q(a, la + 0.13, ta), Q(b, lb + 0.13, tb), Q(b, lb + 0.13, tb + 0.3), Q(a, la + 0.13, ta + 0.3), lk.string);
+                B.quad(Q(a, la + 0.13, ta + 0.3), Q(b, lb + 0.13, tb + 0.3), Q(b, lb, tb + 0.3), Q(a, la, ta + 0.3), lk.string);
             }
-        } else {
-            // Plinth, balusters, rail; posts every few metres.
-            auto Q = [&](double s, double l, double z) { return C.W(s, sd * l, z); };
-            for (size_t k = 0; k + 1 < ss.size(); ++k) {
-                const double a = ss[k], b = ss[k + 1];
-                const double ia = pin(a), ib = pin(b), oa = lat(sd, a), ob = lat(sd, b), za = D(a, oa), zb = D(b, ob);
-                B.quad(Q(a, oa, za - 0.05), Q(b, ob, zb - 0.05), Q(b, ob, zb + 0.28), Q(a, oa, za + 0.28), lk.coping);
-                B.quad(Q(a, ia, za), Q(b, ib, zb), Q(b, ib, zb + 0.28), Q(a, ia, za + 0.28), lk.coping);
-                B.quad(Q(a, ia, za + 0.28), Q(b, ib, zb + 0.28), Q(b, ob, zb + 0.28), Q(a, oa, za + 0.28), lk.coping);
-                // rail
-                const double ra = 0.5 * (ia + oa), rb = 0.5 * (ib + ob);
-                member(B, Q(a, ra, za + 1.0), Q(b, rb, zb + 1.0), 0.36, 0.2, C.side(a), lk.coping);
-            }
-            const double L = br.sB - br.sA;
-            const int nPost = std::max(1, (int)std::lround(L / 3.0));
-            if (C.lod)  // a solid panel for the balusters
+            const double in = 0.15;  // the parapet's inner face, in from the paved edge
+            auto pin = [&](double s) { return C.edge(sd, s) - in; };
+            if (stone) {
+                const double hP = 0.95;
+                face(B, [&](double u, double z) { return C.W(u, sd * lat(sd, u), z); }, pa, pb, [&](double s) { return D(s, lat(sd, s)) - 0.05; },
+                     [&](double s) { return D(s, lat(sd, s)) + hP; }, lk.wall);
+                face(B, [&](double u, double z) { return C.W(u, sd * pin(u), z); }, pa, pb, [&](double s) { return D(s, pin(s)); },
+                     [&](double s) { return D(s, pin(s)) + hP; }, lk.wall);
+                // Coping, a little proud both sides.
                 for (size_t k = 0; k + 1 < ss.size(); ++k) {
                     const double a = ss[k], b = ss[k + 1];
-                    const double la = 0.5 * (pin(a) + lat(sd, a)), lb = 0.5 * (pin(b) + lat(sd, b)), za = D(a, la), zb = D(b, lb);
-                    B.quad(Q(a, la, za + 0.28), Q(b, lb, zb + 0.28), Q(b, lb, zb + 0.9), Q(a, la, za + 0.9), shade(lk.coping, 0.8));
+                    const uint32_t c = lk.coping;
+                    const double ia = pin(a) - 0.06, ib = pin(b) - 0.06, oa = lat(sd, a) + 0.07, ob = lat(sd, b) + 0.07;
+                    const double za = D(a, lat(sd, a)) + hP, zb = D(b, lat(sd, b)) + hP;
+                    auto Q = [&](double s, double l, double z) { return C.W(s, sd * l, z); };
+                    B.quad(Q(a, ia, za + 0.17), Q(b, ib, zb + 0.17), Q(b, ob, zb + 0.17), Q(a, oa, za + 0.17), c);
+                    B.quad(Q(a, oa, za), Q(b, ob, zb), Q(b, ob, zb + 0.17), Q(a, oa, za + 0.17), c);
+                    B.quad(Q(a, ia, za), Q(b, ib, zb), Q(b, ib, zb + 0.17), Q(a, ia, za + 0.17), c);
+                    B.quad(Q(a, ia, za), Q(b, ib, zb), Q(b, ob, zb), Q(a, oa, za), shade(c, 0.85));
+                    if (k == 0) B.quad(Q(a, ia, za), Q(a, oa, za), Q(a, oa, za + 0.17), Q(a, ia, za + 0.17), c);
+                    if (k + 2 == ss.size()) B.quad(Q(b, ib, zb), Q(b, ob, zb), Q(b, ob, zb + 0.17), Q(b, ib, zb + 0.17), c);
                 }
-            for (int pidx = 0; pidx <= nPost && C.lod == 0; ++pidx) {
-                const double s0 = br.sA + L * pidx / nPost;
-                const double l = 0.5 * (pin(s0) + lat(sd, s0)), z = D(s0, l);
-                boxS(C, s0 - 0.22, s0 + 0.22, sd * l - 0.22, sd * l + 0.22, z, z + 1.12, lk.string);
-                if (pidx == nPost) break;
-                const double s1 = br.sA + L * (pidx + 1) / nPost;
-                const int nb = std::max(1, (int)std::floor((s1 - s0 - 0.44) / 0.32));
-                for (int q = 0; q < nb; ++q) {
-                    const double s = s0 + 0.22 + (s1 - s0 - 0.44) * (q + 0.5) / nb, lq = 0.5 * (pin(s) + lat(sd, s)), zq = D(s, lq);
-                    boxS(C, s - 0.065, s + 0.065, sd * lq - 0.065, sd * lq + 0.065, zq + 0.28, zq + 0.9, lk.coping);
+            } else {
+                // Plinth, balusters, rail; posts every few metres.
+                auto Q = [&](double s, double l, double z) { return C.W(s, sd * l, z); };
+                for (size_t k = 0; k + 1 < ss.size(); ++k) {
+                    const double a = ss[k], b = ss[k + 1];
+                    const double ia = pin(a), ib = pin(b), oa = lat(sd, a), ob = lat(sd, b), za = D(a, oa), zb = D(b, ob);
+                    B.quad(Q(a, oa, za - 0.05), Q(b, ob, zb - 0.05), Q(b, ob, zb + 0.28), Q(a, oa, za + 0.28), lk.coping);
+                    B.quad(Q(a, ia, za), Q(b, ib, zb), Q(b, ib, zb + 0.28), Q(a, ia, za + 0.28), lk.coping);
+                    B.quad(Q(a, ia, za + 0.28), Q(b, ib, zb + 0.28), Q(b, ob, zb + 0.28), Q(a, oa, za + 0.28), lk.coping);
+                    // rail
+                    const double ra = 0.5 * (ia + oa), rb = 0.5 * (ib + ob);
+                    member(B, Q(a, ra, za + 1.0), Q(b, rb, zb + 1.0), 0.36, 0.2, C.side(a), lk.coping);
+                }
+                const double L = pb - pa;
+                const int nPost = std::max(1, (int)std::lround(L / 3.0));
+                if (C.lod)  // a solid panel for the balusters
+                    for (size_t k = 0; k + 1 < ss.size(); ++k) {
+                        const double a = ss[k], b = ss[k + 1];
+                        const double la = 0.5 * (pin(a) + lat(sd, a)), lb = 0.5 * (pin(b) + lat(sd, b)), za = D(a, la), zb = D(b, lb);
+                        B.quad(Q(a, la, za + 0.28), Q(b, lb, zb + 0.28), Q(b, lb, zb + 0.9), Q(a, la, za + 0.9), shade(lk.coping, 0.8));
+                    }
+                for (int pidx = 0; pidx <= nPost && C.lod == 0; ++pidx) {
+                    const double s0 = pa + L * pidx / nPost;
+                    const double l = 0.5 * (pin(s0) + lat(sd, s0)), z = D(s0, l);
+                    boxS(C, s0 - 0.22, s0 + 0.22, sd * l - 0.22, sd * l + 0.22, z, z + 1.12, lk.string);
+                    if (pidx == nPost) break;
+                    const double s1 = pa + L * (pidx + 1) / nPost;
+                    const int nb = std::max(1, (int)std::floor((s1 - s0 - 0.44) / 0.32));
+                    for (int q = 0; q < nb; ++q) {
+                        const double s = s0 + 0.22 + (s1 - s0 - 0.44) * (q + 0.5) / nb, lq = 0.5 * (pin(s) + lat(sd, s)), zq = D(s, lq);
+                        boxS(C, s - 0.065, s + 0.065, sd * lq - 0.065, sd * lq + 0.065, zq + 0.28, zq + 0.9, lk.coping);
+                    }
                 }
             }
-        }
-        // End piers of the parapet.
-        for (double s : {br.sA, br.sB - 0.7}) {
-            const double l0 = pin(s) - 0.05, l1 = lat(sd, s) + 0.1, z = D(s, lat(sd, s));
-            const double lo = sd > 0 ? l0 : -l1, hi = sd > 0 ? l1 : -l0;
-            boxS(C, s, s + 0.7, lo, hi, z - 0.3, z + 1.35, lk.string);
-            boxS(C, s - 0.06, s + 0.76, lo - 0.06, hi + 0.06, z + 1.35, z + 1.5, lk.coping);
+            // End piers of the parapet.
+            for (double s : {pa, pb - 0.7}) {
+                const double l0 = pin(s) - 0.05, l1 = lat(sd, s) + 0.1, z = D(s, lat(sd, s));
+                const double lo = sd > 0 ? l0 : -l1, hi = sd > 0 ? l1 : -l0;
+                boxS(C, s, s + 0.7, lo, hi, z - 0.3, z + 1.35, lk.string);
+                boxS(C, s - 0.06, s + 0.76, lo - 0.06, hi + 0.06, z + 1.35, z + 1.5, lk.coping);
+            }
         }
     }
 }
@@ -932,7 +958,7 @@ void girderBridge(const Ctx& C, const BridgeRun& br, const std::vector<GoreSpan>
             auto quad = [&](const P3& p0, const P3& p1, const P3& p2, const P3& p3, uint32_t c) { B.quad(p0, p1, p2, p3, c); };
             quad(Q(a, la, -slab - 0.8), Q(b, lb, -slab - 0.8), Q(b, lb, 0), Q(a, la, 0), cEdge);
             quad(Q(a, la, -slab - 0.8), Q(b, lb, -slab - 0.8), Q(b, lb + dir * 0.35, -slab - 0.8), Q(a, la + dir * 0.35, -slab - 0.8), cEdge);
-            if (goreSide != 0 && gored(goreSide, 0.5 * (a + b))) continue;
+            if ((goreSide != 0 && gored(goreSide, 0.5 * (a + b))) || C.claimed(0.5 * (a + b))) continue;
             for (size_t e = 0; e + 1 < bar.size(); ++e)
                 quad(Q(a, la + dir * bar[e][0], bar[e][1]), Q(b, lb + dir * bar[e][0], bar[e][1]), Q(b, lb + dir * bar[e + 1][0], bar[e + 1][1]),
                      Q(a, la + dir * bar[e + 1][0], bar[e + 1][1]), e == 1 ? shade(cBarrier, 1.05) : cBarrier);
@@ -1099,9 +1125,11 @@ std::vector<std::pair<double, double>> bridgePieces(const Road& r, const BridgeR
     return v;
 }
 
-void buildBridge(const Road& r, const Terrain& T, Builder& B, const BridgeRun& b, int lod, const std::vector<GoreSpan>& gores, double w0, double w1) {
+void buildBridge(const Road& r, const Terrain& T, Builder& B, const BridgeRun& b, int lod, const std::vector<GoreSpan>& gores, double w0, double w1,
+                 const std::vector<std::pair<double, double>>* claims) {
     if (b.sB - b.sA < 2.0) return;
     Ctx C{r, T, B, runSeed(r, b), 0, {}, 0};
+    C.claims = claims;
     C.lod = lod;
     gLod = lod;
     switch (bridgeType(r, T, b)) {

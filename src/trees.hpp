@@ -170,8 +170,14 @@ public:
         for (int k = 0; k < 3; ++k) sweep_[k] = (float)sweep[k];
         sweep_[3] = (float)reach;
     }
+    // The models within this of the camera (m; 0: none) also into a list of their own, for the
+    // headlights' shadow maps (drawShadow with a reach: those alone); before plan.
+    void setNearList(float reach) { nearReach_ = reach; }
     // Into a shadow map (the models and the four-plane slices: the far ones are past any shadow).
-    void drawShadow(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float viewProj[16], bool twoPlanes);
+    // (faceCamera: the far trees' one plane each turned to the camera, not the sun: for the headlights, which are by it;
+    // reach > 0: only the near list (setNearList), nothing else)
+    void drawShadow(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float viewProj[16], bool twoPlanes, bool faceCamera = false,
+                    float reach = 0.0f);
     void draw(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const float viewProj[16], const float sun[3], const float fog[3],
               float fogDensity, bool wire);
 
@@ -204,7 +210,7 @@ private:
     };
     struct Out { float p[4], q[4]; };
     struct CellGpu { float o[4]; uint32_t c[4]; };
-    struct CompU { float planes[5][4], cam[4], lod[4]; uint32_t cap[4]; float wind[4], bounds[kMaxTreeVariants][4], thin[4], sweep[4]; };
+    struct CompU { float planes[5][4], cam[4], lod[4]; uint32_t cap[4]; float wind[4], bounds[kMaxTreeVariants][4], thin[4], sweep[4], near[4]; };
     bool loadAssets();
     bool loadVariant(const std::string& obj, const std::string& imgs, int type, std::vector<float>& verts, std::vector<uint32_t>& idx,
                      int index);
@@ -230,6 +236,7 @@ private:
     uint32_t slotCount_ = 0;
     std::vector<CellGpu> cellList_;
     CompU cu_{};
+    float nearReach_ = 0.0f;
     uint64_t candidates_ = 0;
     double time_ = 0;
     float wind_[4] = {};

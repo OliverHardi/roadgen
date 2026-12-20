@@ -127,6 +127,8 @@ struct Options {
     std::string post;         // exposure and tone (--post compensation=0.5,look=0)
     std::string rays;         // light shafts (--rays strength=2,haze=1)
     std::string ssao;         // ambient occlusion (--ssao radius=1.5,strength=1)
+    std::string headlights;   // the headlights (--headlights intensity=45,range=400)
+    std::string signals;      // the traffic signals (--signals intensity=30,time=12)
     std::string windLines;    // wind lines (--wind-lines count=40,testSpeed=30)
     int msaa = 1;             // samples a pixel (1, 2 or 4; TAA by default)
     std::string taa;          // temporal anti-aliasing (--taa on=1,history=0.9; --aa taa: on, one sample)
@@ -418,6 +420,8 @@ bool App::init(const Options& opt) {
     if (!opt_.post.empty()) post_.set(opt_.post);
     if (!opt_.rays.empty()) v3_.rays.set(opt_.rays);
     if (!opt_.ssao.empty()) v3_.ssao.set(opt_.ssao);
+    if (!opt_.headlights.empty()) v3_.headlights.set(opt_.headlights);
+    if (!opt_.signals.empty()) setSignals(v3_.signals, opt_.signals);
     if (!opt_.windLines.empty()) v3_.windLines.set(opt_.windLines);
     if (!opt_.grass.empty()) v3_.grass.set(opt_.grass);
     if (!opt_.flowers.empty()) v3_.flowers.set(opt_.flowers);
@@ -806,7 +810,14 @@ void App::buildIntersections() {
             std::vector<IxLegInput> in = {{host, j.otherStation, true, true}, {host, j.otherStation, false, true},
                                           {&e.road, j.atStart ? 0.0 : e.road.align.length, j.atStart, false}};
             ixIndex_[key] = (int)intersections_.size();
-            Intersection ix = buildIntersection(P_, j.pos, host->profile.z(j.otherStation), kIxTee, kCtlStop, 0, 0, in);
+            // (Signals: a highway branching off a highway half the time, a busy country road off one a third of it.)
+            const double roll = unitFromHash(hashCombine(key, 0x5197));
+            const bool sig = host->roadClass == kHighway && host->dirtAt(j.otherStation) < 0.5f &&
+                             e.road.dirtAt(j.atStart ? 0.0 : e.road.align.length) < 0.5f &&
+                             (e.road.roadClass == kHighway ? roll < P_.teeSignalChance
+                                                           : e.road.roadClass == kCountry && e.road.importance >= P_.countryTeeImportance &&
+                                                                 roll < P_.countryTeeSignalChance);
+            Intersection ix = buildIntersection(P_, j.pos, host->profile.z(j.otherStation), kIxTee, sig ? kCtlSignals : kCtlStop, 0, 0, in);
             ix.branch = true;
             ix.dirt = host->dirtAt(j.otherStation) > 0.5f && e.road.dirtAt(j.atStart ? 0.0 : e.road.align.length) > 0.5f;
             intersections_.push_back(std::move(ix));
@@ -3865,6 +3876,8 @@ void App::drawUi() {
         v3_.water.ui();
         v3_.rays.ui();
         v3_.ssao.ui();
+        v3_.headlights.ui();
+        signalsUi(v3_.signals);
         v3_.windLines.ui();
         post_.ui();
         if (ImGui::CollapsingHeader("Anti-aliasing")) {
@@ -4969,6 +4982,8 @@ int main(int argc, char** argv) {
         else if (a == "--post") opt.post = next();
         else if (a == "--rays") opt.rays = next();
         else if (a == "--ssao") opt.ssao = next();
+        else if (a == "--headlights") opt.headlights = next();
+        else if (a == "--signals") opt.signals = next();
         else if (a == "--wind-lines") opt.windLines = next();
         else if (a == "--msaa") opt.msaa = std::atoi(next());
         else if (a == "--taa") opt.taa = next();

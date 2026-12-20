@@ -141,6 +141,7 @@ std::vector<std::pair<double, double>> drawnRanges(const Road& r, const Claims& 
 }
 
 double padWall(const Stamp& st, V2 p) {
+    if (st.deck) return 0.0;
     double w = 0;
     for (const PadLeg& L : st.legs)
         if (L.bridge) w = std::max(w, 1.0 - smoothstep(0.0, (double)L.wingR, distToSegment(p, L.ea, L.eb)));
@@ -243,6 +244,34 @@ std::shared_ptr<Stamp> makeStamp(const Road& r, const Terrain& T, const Earthwor
             }
         }
     }
+    // Ditches: on flat ground (little cut or fill across the road and 25 m
+    // either side), clear of water; deepest along highways, shallow by a
+    // dirt track; easing in over 25 m from a structure, a wall or an end
+    // (a junction, where the ditch would otherwise wrap round it).
+    {
+        const double depth = r.isRamp ? 1.1 : r.roadClass == kCountry ? 1.2 : 1.6;
+        std::vector<float> d(P.size(), 0.0f);
+        for (size_t k = 0; k < P.size(); ++k) {
+            const StampPt& p = P[k];
+            if (p.kind != kGround || p.wall > 0 || p.abut) continue;
+            double f = 1.0 - smoothstep(1.0, 3.0, (double)p.diff);
+            if (f <= 0) continue;
+            for (int sd : {-1, 1}) {
+                const double x = p.x + sd * p.nx * (p.hw + 4.0), y = p.y + sd * p.ny * (p.hw + 4.0);
+                if (T.water(x, y) > p.z - 1.6) f = 0;
+            }
+            d[k] = (float)(f * depth * (1.0 - 0.55 * p.dirt));
+        }
+        // Distance (along) to the nearest point without one, or an end.
+        constexpr double kEase = 25.0;
+        for (size_t k = 0; k < P.size(); ++k) {
+            if (d[k] <= 0) continue;
+            double near = std::min((double)k, (double)(P.size() - 1 - k)) * r.step;
+            for (size_t j = k > 4 ? k - 4 : 0; j < std::min(P.size(), k + 5); ++j)
+                if (d[j] <= 0 || P[j].kind != kGround) near = std::min(near, std::abs((double)j - (double)k) * r.step);
+            P[k].ditch = d[k] * (float)smoothstep(8.0, kEase, near);
+        }
+    }
     // Tight curves (hairpins): points in between, so the graded strip
     // follows the curve rather than its 10 m chords (the pavement's outer
     // edge would overhang them).
@@ -257,6 +286,7 @@ std::shared_ptr<Stamp> makeStamp(const Road& r, const Terrain& T, const Earthwor
         for (int q = 1; q < pieces; ++q) {
             StampPt m = ptAt((i0 + k + (double)q / pieces) * r.step, P[k].kind);
             m.wall = P[k].wall + (P[k + 1].wall - P[k].wall) * (float)q / pieces;
+            m.ditch = P[k].ditch + (P[k + 1].ditch - P[k].ditch) * (float)q / pieces;
             fine.push_back(m);
             any = true;
         }
@@ -306,10 +336,17 @@ std::shared_ptr<Stamp> makeStamp(const Intersection& ix, const Terrain& T, const
         }
         st->legs.push_back(pl);
     }
-    double rad = 0;
+    double rad = 0, below = 0;
     for (V2 p : ix.outline) {
         rad = std::max(rad, dist(p, ix.pos));
         st->core.add(p);
+        below += ix.z - std::max(T.height(p.x, p.y), T.water(p.x, p.y));
+    }
+    {
+        int bridges = 0;
+        for (const PadLeg& L : st->legs) bridges += L.bridge;
+        below /= std::max<size_t>(1, ix.outline.size());
+        st->deck = bridges >= 2 || (bridges >= 1 && below > 10.0);
     }
     const float diff = cutFill(T, ix.pos, {1, 0}, rad, ix.z);
     st->pts.push_back({ix.pos.x, ix.pos.y, (float)ix.z, (float)rad, 0.0f, 1.0f, 0.0f, diff, kGround});
@@ -391,6 +428,7 @@ void applyStamp(const Stamp& st, const Earthworks& ew, std::vector<float>& h, st
                 double y0, double spc, std::vector<float>* prio, bool cover, std::vector<float>* influence) {
     const Box gb{{x0, y0}, {x0 + (nx - 1) * spc, y0 + (ny - 1) * spc}};
     if (!st.box.overlaps(gb)) return;
+    if (st.deck) return;  // (a junction on a deck leaves the ground alone; its site keeps it below)
     const double flat = ew.flat * st.reach;
     std::vector<float> bw((size_t)nx * ny, 0.0f), bz((size_t)nx * ny, 0.0f), bd((size_t)nx * ny, 1e30f), bk((size_t)nx * ny, 1e30f);
     // Every segment's pull on a cell, for a weighted level: where two
@@ -402,6 +440,8 @@ void applyStamp(const Stamp& st, const Earthworks& ew, std::vector<float>& h, st
     // Nearest segment of all, when it's walled: its ground wins outright (so
     // the neighbouring slopes don't spill round the wing walls).
     std::vector<float> nd((size_t)nx * ny, 1e30f), nw((size_t)nx * ny, -1.0f), nz((size_t)nx * ny, 0.0f), ns((size_t)nx * ny, 0.0f);
+    // ... and how deep a ditch it cuts there (eased to nothing at its ends).
+    std::vector<float> dch((size_t)nx * ny, 0.0f);
     // ... except over stretches of the road far from that wall along it
     // (another hairpin leg): past the wall's reach they still grade the
     // ground, so it doesn't stop dead along the abutment's line.
@@ -428,6 +468,8 @@ void applyStamp(const Stamp& st, const Earthworks& ew, std::vector<float>& h, st
                 if (c.d >= nd[q]) return;
                 nd[q] = (float)c.d;
                 ns[q] = (float)sAt;
+                const double dep = a.ditch + (b.ditch - a.ditch) * c.t;
+                dch[q] = dep > 0.01 ? (float)(dep * ditchProfile(c.d - c.hw, dep)) : 0.0f;
                 if (!walled) {
                     nw[q] = -1.0f;
                     return;
@@ -493,6 +535,7 @@ void applyStamp(const Stamp& st, const Earthworks& ew, std::vector<float>& h, st
             if (w >= 1.0f) (*prio)[q] = bk[q];
         }
         h[q] += (z - h[q]) * w;
+        if (!walledHere) h[q] -= dch[q];
         forest[q] *= 1.0f - std::min(1.0f, w * 1.5f);  // cleared under the road and its slopes
     }
     coverTubes();
@@ -701,7 +744,7 @@ std::shared_ptr<Site> solveSite(const SitePlan& plan, const Terrain& T, const Ea
         if (st.pad()) {
             Box pb;
             for (V2 p : st.outline) pb.add(p);
-            pb = pb.expanded(flat + spc);
+            pb = pb.expanded(st.deck ? 12.0 + spc : flat + spc);
             const int i0 = std::max(0, (int)std::ceil((pb.lo.x - x0) / spc)), i1 = std::min(nx - 1, (int)std::floor((pb.hi.x - x0) / spc));
             const int j0 = std::max(0, (int)std::ceil((pb.lo.y - y0) / spc)), j1 = std::min(ny - 1, (int)std::floor((pb.hi.y - y0) / spc));
             for (int j = j0; j <= j1; ++j)
@@ -711,6 +754,11 @@ std::shared_ptr<Site> solveSite(const SitePlan& plan, const Terrain& T, const Ea
                     const bool inside = insidePoly(st.outline, p);
                     double dE;
                     const V2 at = closestOnPoly(st.outline, p, dE);
+                    if (st.deck) {  // on a deck: the ground under it (and rising 1:1 beside it) kept below its underside
+                        constexpr double kUnder = 1.9;
+                        ub[q] = std::min(ub[q], (float)(padHeight(st, at) - kUnder + (inside ? 0.0 : dE)));
+                        continue;
+                    }
                     if (!inside && dE > flat) continue;
                     // Bridge legs: their abutment at the mouth, wing walls along
                     // the pad's edge either side. In front of the mouth (under

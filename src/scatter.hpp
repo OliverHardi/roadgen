@@ -34,7 +34,9 @@ namespace rg {
 constexpr int kGrassRes = 128;  // mask texels per level-0 tile side (0.5 m)
 
 // The mask for a level-0 tile from its samples (res x res, `border` of them
-// round the node, `spc` apart; node origin ox, oy): 8 bit, kGrassRes^2.
+// round the node, `spc` apart; node origin ox, oy): kGrassRes^2, two bytes
+// each: the grass (as above), and how clear of the roads (the same clearing
+// on its own, 1 clear: the terrain shader's gravel by the verges).
 // stamps: those that may reach the tile.
 std::vector<uint8_t> grassMask(const std::vector<float>& h, const std::vector<float>& water, const std::vector<float>& forest, int res,
                                int border, double spc, double ox, double oy, const std::vector<std::shared_ptr<const Stamp>>& stamps);
@@ -60,7 +62,7 @@ struct ScatterParams {
     float wind = 0.8f;        // strength
     float windSpeed = 1.39f;
     float groundWind = 0.46f;     // the ground texture's normal bent by the same gusts: how much ...
-    float groundWindTo = 544.0f;  // ... out to (m)
+    float groundWindTo = 1000.0f;  // ... out to (m)
     float windDirDeg = 30.0f;  // blowing toward (0: east, 90: north)
     // Colour: the base colour, pulled toward the terrain palette's colour
     // there and toward the ground texture's mean colour; dry patches toward
@@ -116,6 +118,8 @@ public:
     void shutdown();
     // A level-0 tile's mask into its layer.
     void uploadMask(uint32_t layer, const std::vector<uint8_t>& mask);
+    // The masks (RG8, a layer per terrain tile: level 0 only), for the terrain shader.
+    SDL_GPUTexture* masks() const { return masks_; }
     // The tuning sliders (inside an ImGui window).
     void ui();
     // Sets parameters from "name=value,..." (its option; names as

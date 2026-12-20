@@ -12,7 +12,8 @@ layout(location = 0) out vec4 frag;
 layout(location = 1) out vec2 fragDist;  // how far (m): the water's reflections and refraction read it (view3d.cpp); the share of
                                           // the pixel the sky's light makes, times how much AO it takes (ssao.cpp)
 // The sky's light (sky.cpp; 1 at the reference sun) and the fog toward the sun.
-layout(set = 3, binding = 1) uniform SkyU { vec4 uSunCol; vec4 uAmbCol; vec4 uFogSun; mat4 uShadowM[3]; vec4 uShadowTexel; vec4 uShadowOn; vec4 uCloudSh; vec4 uJit; };
+layout(set = 3, binding = 1) uniform SkyU { vec4 uSunCol; vec4 uAmbCol; vec4 uFogSun; mat4 uShadowM[3]; vec4 uShadowTexel; vec4 uShadowOn; vec4 uCloudSh; vec4 uJit;
+                                       mat4 uHeadM[2]; vec4 uHeadPos[2]; vec4 uHeadF; vec4 uHeadR; vec4 uHeadCol; vec4 uHeadBeam; vec4 uHeadMap; };  // (the headlights: headlights.glsl)
 // The sun's shadows (shadows.cpp: three cascades, camera-relative; texel
 // sizes (m) and the fade's start; on, out to (m), filter width (uv), strength).
 // The point is moved off its surface (along its normal and toward the sun) by
@@ -63,6 +64,7 @@ float shadowMapAt(vec3 rel, vec3 n) {
 // their gamma. The fog colours are linear (sky.cpp), but the fog is mixed
 // in as it always was, over display values (by gamma alone, so fully
 // fogged is the sky's own linear colour at the horizon).
+#include "headlights.glsl"
 vec3 toLinear(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
 vec3 toDisplay(vec3 c) { return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)); }
 vec3 fogAt(vec3 rel) { return mix(uFogColor.rgb, uFogSun.rgb, pow(0.5 + 0.5 * dot(normalize(rel), normalize(uSun.xyz)), uFogSun.w)); }
@@ -76,8 +78,9 @@ void main() {
     float diff = max(dot(n, normalize(uSun.xyz)), 0.0) * shadowAt(vRel, n);
     // The face is retroreflective sheeting: bright even out of the sun.
     vec3 amb = (front ? 0.78 : 0.42) * uAmbCol.rgb, lit = amb + (front ? 0.3 : 0.68) * diff * uSunCol.rgb;
-    vec3 c = (front ? t.rgb : vec3(0.5, 0.51, 0.5)) * lit;
+    vec3 alb = front ? t.rgb : vec3(0.5, 0.51, 0.5), c = alb * lit;
+    vec3 hl = headlightAt(vRel, n, n, 0.0);
     float f = 1.0 - exp(-length(vRel) * uParams.x);
-    frag = vec4(toLinear(mix(c, toDisplay(fogAt(vRel)), f)), a);
-    fragDist = vec2(length(vRel), dot(amb, vec3(0.2126, 0.7152, 0.0722)) / max(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 1e-4) * (1.0 - f));
+    frag = vec4(toLinear(mix(c, toDisplay(fogAt(vRel)), f)) + toLinear(alb) * hl * (1.0 - f), a);
+    fragDist = vec2(length(vRel), dot(amb, vec3(0.2126, 0.7152, 0.0722)) / max(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 1e-4) * (1.0 - f) * headShare(lit, hl));
 }

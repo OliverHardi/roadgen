@@ -53,8 +53,10 @@ BridgeShape bridgeShape(const Road& r, const Terrain& T, const BridgeRun& b);
 // drawn with the rest of the road), at a detail: 0 near, 1 mid, 2 far;
 // only its part between stations w0 and w1 (a girder bridge or truss: the
 // arches are built whole).
+// claims: stretches junction surfaces cover (the bridge's parapets and
+// barriers stop there: the junction's deck has its own).
 void buildBridge(const Road& r, const Terrain& T, Builder& B, const BridgeRun& b, int lod, const std::vector<GoreSpan>& gores,
-                 double w0 = -1e300, double w1 = 1e300);
+                 double w0 = -1e300, double w1 = 1e300, const std::vector<std::pair<double, double>>* claims = nullptr);
 // The pieces a bridge is built in (stations), each its own mesh at its own
 // detail: a long girder viaduct or truss in pieces of about kBridgePiece
 // (a truss's spans go to the piece their middle is in), an arch whole.
