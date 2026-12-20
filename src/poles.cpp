@@ -150,6 +150,7 @@ void woodPole(const PoleSite& p, Builder& B, int lod) {
     const uint32_t wood = col(92, 74, 56), arm = col(80, 64, 48), porcelain = col(176, 180, 176), can = col(128, 132, 130);
     const V3 o{p.x, p.y, p.z}, u = flat(perp(p.dir)), top = o + kUp * p.h, armC = top - kUp * kArmDown;
     if (lod == 0) {
+        B.solid({o.x, o.y, o.z - 0.6}, {o.x, o.y, o.z - 0.6}, 0.28, p.h + 0.6);
         prism(B, o - kUp * 0.6, top, 0.15, 0.11, 6, wood, true);
         boxAlong(B, armC - u * kArmHalf, armC + u * kArmHalf, kUp, 0.11, 0.10, arm, true);
         for (double s : {-1.0, 1.0})  // the arm's braces
@@ -196,6 +197,11 @@ void steelTower(const PoleSite& p, Builder& B, int lod) {
     const uint32_t steel = col(146, 150, 148), glass = col(104, 124, 120);
     const Tower t = towerOf(p);
     const double H = t.H;
+    if (lod == 0)  // (solid: the legs' lower parts, the body's bottom)
+        for (int c = 0; c < 4; ++c) {
+            const V3 a = t.corner(0, c) - kUp * 0.5;
+            B.solid({a.x, a.y, a.z}, {a.x, a.y, a.z}, 0.6, 6.5);
+        }
     const double Z[9] = {0, 0.13 * H, 0.26 * H, 0.38 * H, 0.5 * H, t.armZ(0), t.armZ(1), t.armZ(2), H};
     // A corner at level j (the bottom level: the leg's own ground).
     auto C = [&](int j, int c) {
@@ -684,6 +690,7 @@ void buildFences(const std::vector<FenceRun>& runs, Builder& B, int lod) {
                 B.quad({u.x, u.y, z0}, {v.x, v.y, z0}, {v.x, v.y, z1}, {u.x, u.y, z1}, shade(pc, e % 2 ? 0.92 : 1.0));
             }
             if (lod == 0) B.quad({cs[0].x, cs[0].y, z1}, {cs[1].x, cs[1].y, z1}, {cs[2].x, cs[2].y, z1}, {cs[3].x, cs[3].y, z1}, pc);
+            if (lod == 0) B.solid({p.x, p.y, p.z - 0.3}, {q.x, q.y, q.z - 0.3}, 0.2, 1.4);  // (solid: posts and rails as one)
             // The rails to the next post, nailed to the posts' outer face.
             const V2 dq = normalize(V2{q.x - p.x, q.y - p.y}), side = V2{dq.y, -dq.x} * 0.09;
             const V2 pa{p.x + side.x, p.y + side.y}, qa{q.x + side.x, q.y + side.y}, th = side * (0.035 / 0.09);

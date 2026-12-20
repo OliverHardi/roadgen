@@ -135,6 +135,7 @@ struct Out {
         }
         const V3 o[4] = {u * -s + n * -s, u * s + n * -s, u * s + n * s, u * -s + n * s};
         for (int k = 0; k < 4; ++k) B.quad(P(foot + o[k]), P(foot + o[(k + 1) % 4]), P(t + o[(k + 1) % 4]), P(t + o[k]), kPost);
+        B.solid({foot.x, foot.y, foot.z}, {foot.x, foot.y, foot.z}, 2 * s, top - foot.z);
     }
     // An assembly: a post at `at` (ground there: `ground`), its panels
     // stacked down from the top, the lowest one's bottom `bottom` m over
@@ -489,6 +490,7 @@ void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const
                         const V2 pp = at + V2{u.x, u.y} * (side * 0.3 * z.w) - n2 * 0.12;
                         const double gz = std::min(ground(pp), edgeZ);
                         beam(B, V3{pp.x, pp.y, gz - 0.6}, V3{pp.x, pp.y, zc + 0.35 * z.h}, 0.09, kSteel);
+                        if (lod == 0) B.solid({pp.x, pp.y, gz - 0.6}, {pp.x, pp.y, gz - 0.6}, 0.18, zc + 0.35 * z.h - gz + 0.6);
                     }
                     GuideOut go{panels, B, V3{at.x, at.y, zc}, u, n};
                     go.draw(g, z);
@@ -542,6 +544,7 @@ void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const
                         const V2 base = q.p + q.n * lat + back;
                         const double gz = std::min(ground(base), surfaceZ(r, s, lat)), top = zc + kTH + 0.1;
                         beam(B, V3{base.x, base.y, gz - 0.8}, V3{base.x, base.y, gz + 0.3}, 0.75, col(160, 158, 150));
+                        if (lod == 0) B.solid({base.x, base.y, gz - 0.8}, {base.x, base.y, gz - 0.8}, 1.5, top - gz + 0.8);  // (solid: the end, footing to chord)
                         for (double d : {-kTD, kTD}) {
                             const V2 p = base + n2 * d;
                             beam(B, V3{p.x, p.y, gz}, V3{p.x, p.y, top}, 0.12, kSteel);

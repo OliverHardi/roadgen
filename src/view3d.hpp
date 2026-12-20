@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "earthworks.hpp"
@@ -36,6 +37,7 @@
 #include "sky.hpp"
 #include "trees.hpp"
 #include "intersections.hpp"
+#include "physics.hpp"
 #include "noise.hpp"
 #include "poles.hpp"
 #include "signs.hpp"
@@ -98,6 +100,12 @@ public:
     // paths yellow, roundabouts orange, splits and merges magenta, loose ends
     // red posts (--lanes, RG_LANES; RG_LANES also prints its checks).
     bool showLanes = std::getenv("RG_LANES") != nullptr;
+    // The collision world (static: the ground and paved surfaces) in cells
+    // round the camera, made on the workers. RG_PHYS: on, and checked once
+    // it's in (raycasts and dropped spheres against the roads' surfaces).
+    bool physOn = std::getenv("RG_PHYS") != nullptr;
+    int physRadius = 2;  // cells either side of the focus
+    Physics* physics() { return phys_.get(); }
     const LaneGraph& laneGraph() const { return lanes_; }
     Headlights headlights;  // the car's (for now the camera's) headlights, shadowed while the sun's aren't (headlights.hpp)
     WindLines windLines;  // streaks in the air: the wind, and speed (windlines.hpp)
@@ -125,7 +133,14 @@ public:
     double viewPixelsH = 1080;     // the view's height in pixels (the wires' least width)
     int pendingTiles() const { return tilesInflight_ + (int)tilesWanted_ + sitesInflight_ + stampsInflight_ + polesInflight_ + (stampsDirty_ ? 1 : 0) + treeInflight_ + treeWanted_; }
     int gradingSites() const { return (int)sites_.size(); }
-    int pendingMeshes() const { return meshesWanted_; }
+    int pendingMeshes() const {
+        int n = meshesWanted_ + (lanesInflight_ ? 1 : 0);
+        for (const auto& [k, c] : physCells_) n += c.inflight || c.loaded != c.ver;
+        return n;
+    }
+    int pending() const {  // (and the physics check, when asked for: a shot waits for it)
+        return pendingMeshes() + (physOn && std::getenv("RG_PHYS") && !physChecked_ ? 1 : 0);
+    }
     int drawnNodes() const { return (int)nodes_.size(); }
     int drawnWaterNodes() const { return waterDrawn_; }
     // Triangles drawn last frame: terrain (ground) and water.
@@ -152,6 +167,23 @@ private:
     std::unordered_map<uint64_t, std::shared_ptr<const Stamp>> stamps_;
     void setStamp(uint64_t key, std::shared_ptr<Stamp> st);
     void markStale(const Box& b);
+    void updatePhysics(const Terrain& T, Workers& workers, V2 focus, const std::vector<RoadRef>& roads, const std::vector<Intersection>& ixs);
+    void checkPhysics(V2 focus, const std::vector<RoadRef>& roads, const std::vector<Intersection>& ixs);
+    std::unique_ptr<Physics> phys_;
+    void setSolids(uint64_t group, std::vector<Builder::Solid>&& v);
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, std::vector<PhysBox>>> solids_;  // group -> phys cell -> boxes
+    std::unordered_set<uint64_t> solidsDirty_;                                                 // phys cells
+    size_t physSolids_ = 0;
+    bool solidsShown_ = false;
+    double physSolidMs_ = 0;
+    struct PhysCellState { int ver = 1, loaded = 0; bool inflight = false; };
+    std::unordered_map<uint64_t, PhysCellState> physCells_;
+    struct PhysDone { uint64_t key; int ver; PhysCellPtr cell; double ms; size_t tris; };
+    std::vector<PhysDone> physDone_;  // (under mx_)
+    double physMs_ = 0;
+    size_t physBuilt_ = 0, physTris_ = 0;
+    bool physChecked_ = false;
+    int physQuiet_ = 0;
     void replanSites();
     struct SiteState { Box box; std::shared_ptr<const Site> site; };
     std::unordered_map<uint64_t, SiteState> sites_;  // by plan signature
@@ -298,9 +330,13 @@ private:
     uint64_t roadSig(const Road& r);
     std::vector<const Mesh*> drawList_, wireList_, signList_;
     LaneGraph lanes_;
+    std::shared_ptr<LaneGraph> lanesDone_;  // (under mx_)
+    double lanesMs_ = 0;                    // (under mx_)
+    bool lanesInflight_ = false;
+    std::unordered_map<uint64_t, std::pair<uint64_t, std::shared_ptr<const Road>>> laneRoads_;  // road key -> (its sig, a copy)
     uint64_t lanesSig_ = 0, lanesBuilt_ = 0;
     V2 lanesAt_{1e30, 1e30};
-    Mesh lanesMesh_;
+    Mesh lanesMesh_, solidsMesh_;  // (solidsMesh_: RG_SOLIDS, the collision boxes, red)
     void buildLanesMesh();
     // The junction legs by road (for its signs); rebuilt when the junctions change.
     std::unordered_map<EdgeKey, std::vector<SignLeg>, EdgeKeyHash> signLegs_;

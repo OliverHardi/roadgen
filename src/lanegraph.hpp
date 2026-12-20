@@ -12,7 +12,9 @@
 // the other legs' mouths by turn paths (cubic curves tangent to both):
 // straight on lane for lane (from the inside out), left turns from the
 // innermost lane into the innermost, right turns from the outermost into
-// the outermost; no U-turns. A turn carries how it is controlled: a signal
+// the outermost; no U-turns (nor turns sharper than 130 degrees).
+// Lane changes: a road lane's neighbours on the same side of its road, and
+// where along it they run beside it. A turn carries how it is controlled: a signal
 // group (signals.hpp), a stop or give-way line on its leg, or nothing.
 // Roundabouts: one ring lane, counter-clockwise, in arcs between the legs'
 // entries and exits, entry paths (giving way) and exit paths.
@@ -56,6 +58,13 @@ struct LanePath {
     float speed = 13.9f;    // m/s
     std::vector<LaneLink> out;
     int in = 0;             // links arriving
+    // A road lane's road station at each point; and the lanes running
+    // alongside it (lane changes): over [from, to] along this one, `lane`
+    // is beside it on the left or right, at `at` along it where this one is
+    // at `from`.
+    std::vector<float> rs;
+    struct Beside { int lane; float from, to, at; bool left; };
+    std::vector<Beside> beside;
     double length() const { return s.empty() ? 0.0 : s.back(); }
 };
 

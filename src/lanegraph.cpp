@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <unordered_map>
 
 #include "earthworks.hpp"
@@ -101,6 +102,42 @@ double outside(const LanePath& L, const std::vector<V2>& poly, V2 o = {0, 0}, do
     return worst;
 }
 
+// A junction's pavement as a signed distance on a 1 m grid (negative in,
+// positive out; bilinear between samples, a few cm off near the edge), for
+// testing many candidate paths quickly.
+struct PavGrid {
+    double x0 = 0, y0 = 0;
+    int nx = 0, ny = 0;
+    std::vector<float> d;
+    explicit PavGrid(const std::vector<V2>& poly) {
+        if (poly.size() < 3) return;
+        Box b;
+        for (V2 p : poly) b.add(p);
+        x0 = std::floor(b.lo.x) - 4, y0 = std::floor(b.lo.y) - 4;
+        nx = (int)std::ceil(b.hi.x - x0) + 5, ny = (int)std::ceil(b.hi.y - y0) + 5;
+        d.resize((size_t)nx * ny);
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                const V2 p{x0 + i, y0 + j};
+                double m = 1e30;
+                for (size_t a = 0, c = poly.size() - 1; a < poly.size(); c = a++) m = std::min(m, distToSegment(p, poly[c], poly[a]));
+                d[(size_t)j * nx + i] = (float)(inside(poly, p) ? -m : m);
+            }
+    }
+    double at(V2 p) const {
+        const double fx = std::clamp(p.x - x0, 0.0, nx - 1.001), fy = std::clamp(p.y - y0, 0.0, ny - 1.001);
+        const int i = (int)fx, j = (int)fy;
+        const double tx = fx - i, ty = fy - j;
+        auto D = [&](int a, int b) { return (double)d[(size_t)b * nx + a]; };
+        return (D(i, j) * (1 - tx) + D(i + 1, j) * tx) * (1 - ty) + (D(i, j + 1) * (1 - tx) + D(i + 1, j + 1) * tx) * ty;
+    }
+    double outside(const LanePath& L) const {
+        double w = 0;
+        for (size_t k = 1; k + 1 < L.pts.size(); ++k) w = std::max(w, at(xy(L.pts[k])));
+        return w;
+    }
+};
+
 int add(LaneGraph& G, LanePath&& L) {
     G.lanes.push_back(std::move(L));
     return (int)G.lanes.size() - 1;
@@ -156,13 +193,14 @@ void roadLanes(LaneGraph& G, const Road& r, const Claims& claims) {
                         if (s > s0 + 0.5 && s < s1 - 0.5) ss.push_back(s);
                     ss.push_back(s1);
                     for (double s : ss) {
+                        L.rs.push_back((float)s);
                         xs.bounds(sd, s, b);
                         const double mid = 0.5 * (b[i] + b[i + 1]), lat = sd == 0 ? -mid : mid;
                         const Sta q = staAt(r, s);
                         const V2 p = q.p + q.n * lat;
                         L.pts.push_back({p.x, p.y, surfaceZ(r, s, lat)});
                     }
-                    if (sd == 1) std::reverse(L.pts.begin(), L.pts.end());
+                    if (sd == 1) std::reverse(L.pts.begin(), L.pts.end()), std::reverse(L.rs.begin(), L.rs.end());
                     finish(L);
                     add(G, std::move(L));
                 }
@@ -178,6 +216,11 @@ void junctionPaths(LaneGraph& G, const Intersection& ix, int ixIndex, const std:
                    const std::vector<std::vector<End>>& leave) {
     const size_t n = ix.legs.size();
     const std::vector<V2> pav = pavement(ix);
+    std::unique_ptr<PavGrid> pgp;  // (made when a path first needs searching)
+    auto grid = [&]() -> const PavGrid& {
+        if (!pgp) pgp = std::make_unique<PavGrid>(pav);
+        return *pgp;
+    };
     auto waitOf = [&](size_t l, int8_t& group) -> uint8_t {
         group = -1;
         if (ix.control == kCtlSignals) return group = (int8_t)signalGroup(ix, l), kWaitSignal;
@@ -229,14 +272,37 @@ void junctionPaths(LaneGraph& G, const Intersection& ix, int ixIndex, const std:
         // keeps to the pavement: the best of a few.
         if (pav.size() >= 3) {
             double prev = outside(T, pav);
+            const PavGrid* pg = prev > 0.3 ? &grid() : nullptr;
             const double R0 = std::max(dist(xy(la.pts.back()), xy(lb.pts.front())), 1.0);
             for (double R = R0; prev > 0.3 && R >= 3.0; R *= 0.85)
                 for (double w0 : {1.0, 1.6})
                     for (double w3 : {1.0, 1.6}) {
                         LanePath U = curve(la.pts.back(), a.h, lb.pts.front(), b.h, type, R, w0, w3);
-                        const double o = outside(U, pav);
+                        const double o = pg->outside(U);
                         if (o < prev) T = std::move(U), prev = o;
                     }
+            // Still off (round an island's nose): through a point on the
+            // pavement between the ends, the shortest that keeps to it.
+            if (prev > 0.3) {
+                const V2 a0 = xy(la.pts.back()), b0 = xy(lb.pts.front()), mid = (a0 + b0) * 0.5;
+                const double rad = 0.6 * dist(a0, b0);
+                double best = 1e30;  // (its length, and 1000 per m it still leaves the pavement)
+                for (double y = -rad; y <= rad; y += 2.0)
+                    for (double x = -rad; x <= rad; x += 2.0) {
+                        const V2 m = mid + V2{x, y};
+                        if (pg->at(m) > -1.0) continue;  // (a metre in, at least)
+                        const LP3 mp{m.x, m.y, 0.5 * (la.pts.back().z + lb.pts.front().z)};
+                        for (V2 hm : {normalize(a.h + b.h), normalize(b0 - a0)}) {
+                            LanePath U = curve(la.pts.back(), a.h, mp, hm, type), V = curve(mp, hm, lb.pts.front(), b.h, type);
+                            U.pts.insert(U.pts.end(), V.pts.begin() + 1, V.pts.end());
+                            finish(U);
+                            const double o = pg->outside(U);
+                            if (o >= prev) continue;
+                            const double score = U.length() + 1000.0 * std::max(0.0, o - 0.3);
+                            if (score < best) best = score, T = std::move(U);
+                        }
+                    }
+            }
         }
         T.ix = ixIndex;
         T.wait = waitOf(l, T.group);
@@ -309,7 +375,7 @@ void junctionPaths(LaneGraph& G, const Intersection& ix, int ixIndex, const std:
             if (o == l || leave[o].empty()) continue;
             const V2 hout = leave[o].front().h;
             const double ang = std::atan2(cross(hin, hout), dot(hin, hout)) * 180.0 / M_PI;
-            if (std::abs(ang) > 150.0) continue;  // (a U-turn)
+            if (std::abs(ang) > 130.0) continue;  // (a U-turn, or as good as one)
             const std::vector<End>& A = arrive[l];
             const std::vector<End>& B = leave[o];
             if (ang > 40.0) connect(A.front(), B.front(), l, kLaneTurn);       // left: inside to inside
@@ -339,6 +405,29 @@ LaneGraph buildLaneGraph(const std::vector<const Road*>& roads, const std::vecto
         roadLanes(G, *r, it == claims.end() ? none : it->second);
         for (size_t k = first; k < G.lanes.size(); ++k) byRoad[r->key].push_back((int)k);
     }
+    // Lane changes: on each road side, lane i's neighbours i - 1 (its left:
+    // a side's lanes run from the reference line outward, which is to the
+    // right of travel on both sides) and i + 1, where both are there.
+    for (auto& [key, ids] : byRoad)
+        for (int a : ids)
+            for (int b : ids) {
+                LanePath &A = G.lanes[a], &B = G.lanes[b];
+                if (A.side != B.side || std::abs(A.index - B.index) != 1) continue;
+                const double lo = std::max(std::min(A.rs.front(), A.rs.back()), std::min(B.rs.front(), B.rs.back()));
+                const double hi = std::min(std::max(A.rs.front(), A.rs.back()), std::max(B.rs.front(), B.rs.back()));
+                if (hi - lo < 10.0) continue;
+                // Road station to distance along a lane.
+                auto along = [](const LanePath& L, double s) {
+                    for (size_t k = 1; k < L.rs.size(); ++k) {
+                        const double r0 = L.rs[k - 1], r1 = L.rs[k];
+                        if ((s - r0) * (s - r1) <= 0 && r0 != r1) return L.s[k - 1] + (s - r0) / (r1 - r0) * (L.s[k] - L.s[k - 1]);
+                    }
+                    return std::abs(s - L.rs.front()) < std::abs(s - L.rs.back()) ? 0.0 : (double)L.s.back();
+                };
+                const bool fwd = A.side == 0;  // (side 0 runs toward +s)
+                const double from = along(A, fwd ? lo : hi), to = along(A, fwd ? hi : lo);
+                A.beside.push_back({b, (float)from, (float)to, (float)along(B, fwd ? lo : hi), B.index < A.index});
+            }
     // Junctions: each leg's lanes arriving at its mouth and leaving it.
     for (size_t x = 0; x < ixs.size(); ++x) {
         const Intersection& ix = ixs[x];
@@ -422,6 +511,7 @@ LaneGraph buildLaneGraph(const std::vector<const Road*>& roads, const std::vecto
     }
     // Checks: loose ends (and whether their road ends there, at no
     // junction), junction paths off the pavement or tight.
+    std::vector<std::vector<V2>> pavOf(ixs.size());
     std::unordered_map<EdgeKey, std::vector<V2>, EdgeKeyHash> mouths;
     for (const Intersection& ix : ixs)
         for (const IxLegGeom& g : ix.legs) mouths[g.key].push_back(g.mouth);
@@ -440,7 +530,8 @@ LaneGraph buildLaneGraph(const std::vector<const Road*>& roads, const std::vecto
         if (L.in == 0) G.loose.push_back({L.pts.front(), (int)id, true, roadEnd(L.pts.front())});
         if (L.type == kLaneRoad || L.ix < 0) continue;
         const Intersection& ix = ixs[L.ix];
-        const std::vector<V2> pav = pavement(ix);
+        if (pavOf[L.ix].empty()) pavOf[L.ix] = pavement(ix);
+        const std::vector<V2>& pav = pavOf[L.ix];
         const bool ring = ix.family == kIxRoundabout && ix.ringRadius > 0;
         const double worst = outside(L, pav.size() >= 3 ? pav : ix.outline, ix.pos, ring ? ix.ringRadius - ix.ringWidth : 0, ring ? ix.ringRadius : 0);
         const bool off = worst > 0.5;
@@ -464,10 +555,13 @@ void reportLaneGraph(const LaneGraph& g) {
         ++n[L.type], km[L.type] += L.length() / 1000.0;
         for (const LaneLink& k : L.out) ++links[k.type];
     }
+    int besides = 0;  // lane-change neighbours
+    for (const LanePath& L : g.lanes) besides += (int)L.beside.size();
     int looseEnd = 0, looseRoad = 0;
     for (const auto& l : g.loose) (l.roadEnd ? looseRoad : looseEnd)++;
     std::printf("lanes: road %d (%.1f km), turns %d, ring %d, entries %d, exits %d; links next %d split %d merge %d\n", n[0], km[0], n[1], n[2],
                 n[3], n[4], links[0], links[1], links[2]);
+    std::printf("lanes: lane-change neighbours %d\n", besides);
     std::printf("lanes: loose ends %d unexpected, %d where a road ends; junction paths off the pavement %d, tighter than 4 m %d\n", looseEnd,
                 looseRoad, g.offPavement, g.sharp);
     std::vector<int> ixs;

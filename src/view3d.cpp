@@ -1,4 +1,5 @@
 #include "view3d.hpp"
+#include "ground.hpp"
 
 #include "images.hpp"
 #include <filesystem>
@@ -237,6 +238,13 @@ void buildGuardrail(Builder& B, const std::vector<RailPt>& pts, bool downStart, 
     }
     for (size_t i = 0; i + 1 < pts.size(); ++i)
         for (int j = 0; j + 1 < kP; ++j) B.quad(P(i, j), P(i, j + 1), P(i + 1, j + 1), P(i + 1, j), steel);
+    // (Solid: posts to rail, 0.3 m deep, lowered with the turned-down ends.)
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        const double h = 0.76 - std::max(sink(len[i]), sink(len[i + 1]));
+        if (h < 0.2) continue;
+        const RailPt &a = pts[i], &b = pts[i + 1];
+        B.solid({a.p.x + a.face.x * 0.14, a.p.y + a.face.y * 0.14, a.p.z}, {b.p.x + b.face.x * 0.14, b.p.y + b.face.y * 0.14, b.p.z}, 0.3, h);
+    }
     // Posts every 2 m (not in the turned-down ends), each with its blockout.
     const int n = std::max(1, (int)std::round(L / 2.0));
     size_t i = 0;
@@ -414,6 +422,7 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
         B.quad(at(k, -0.3, 0), at(k, -0.25, 0.85), at(k + 1, -0.25, 0.85), at(k + 1, -0.3, 0), concrete);
         B.quad(at(k, 0.3, 0), at(k, 0.25, 0.85), at(k + 1, 0.25, 0.85), at(k + 1, 0.3, 0), concrete);
         B.quad(at(k, -0.25, 0.85), at(k, 0.25, 0.85), at(k + 1, 0.25, 0.85), at(k + 1, -0.25, 0.85), concrete);
+        B.solid(at(k, 0, 0), at(k + 1, 0, 0), 0.6, 0.85);
     }
     if (lod < 2) paintLines(Sf.lines, B, white, yellow);
 
@@ -485,6 +494,15 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
             const std::vector<SP>&a = secs[k], &b = secs[k + 1];
             for (size_t i = 0; i + 1 < a.size() && lod < 2; ++i)
                 B.quad(at(k, a[i].l, a[i].dz), at(k + 1, b[i].l, b[i].dz), at(k + 1, b[i + 1].l, b[i + 1].dz), at(k, a[i + 1].l, a[i + 1].dz), a[i].c);
+            // (Solid: the walkways' kerbs, the walls up to the crown, half a metre thick.)
+            {
+                const size_t iR = 2, iL = a.size() - 3;
+                const double crown = tsh.wall + tsh.riseFor(0.5 * (a[iL].l - a[iR].l));
+                B.solid(at(k, 0.5 * (a[0].l + a[iR].l), 0), at(k + 1, 0.5 * (b[0].l + b[iR].l), 0), std::abs(a[iR].l - a[0].l), a[1].dz);
+                B.solid(at(k, 0.5 * (a.back().l + a[iL].l), 0), at(k + 1, 0.5 * (b.back().l + b[iL].l), 0), std::abs(a.back().l - a[iL].l), a[1].dz);
+                B.solid(at(k, a[iR].l - 0.25, 0), at(k + 1, b[iR].l - 0.25, 0), 0.5, crown);
+                B.solid(at(k, a[iL].l + 0.25, 0), at(k + 1, b[iL].l + 0.25, 0), 0.5, crown);
+            }
             if (toMouth[k] < 45.0) {  // the shell: walls and vault 0.7 m out, from the ground up
                 const std::vector<SP> oa = inset(a, -0.7), ob = inset(b, -0.7);
                 for (size_t i = 2; i + 3 < a.size(); ++i)  // (skip the walkways)
@@ -681,7 +699,7 @@ void buildAbutments(const Road& r, const Terrain& T, Builder& B, double s0, doub
             const uint32_t wingC = stoneWings ? col(150, 140, 122) : concrete, wingDark = stoneWings ? col(124, 116, 100) : concreteDark;
             for (int side = 0; side < 2; ++side) {
                 const double sg = side == 1 ? 1.0 : -1.0;
-                struct WP { P3 inB, inT, outT, outB; };
+                struct WP { P3 inB, inT, outT, outB, base; double w, h; };
                 std::vector<WP> wp;
                 for (double s : ss) {
                     const Sta q = staAt(r, s);
@@ -692,13 +710,15 @@ void buildAbutments(const Road& r, const Terrain& T, Builder& B, double s0, doub
                     const double lo = E + sg * (cut ? kWallOut + 0.3 : 0.3), li = E - sg * 0.4;
                     const double top = cut ? std::max(road + 0.9, road + (nat - road) * W + 0.3) : road + 0.9;
                     const double bot = std::min(nat, road) - 14.0;  // well into the ground (a site may grade it below natural)
-                    wp.push_back({P(q, li, q.z - q.bank * li - 0.05), P(q, li, top), P(q, lo, top), P(q, lo, bot)});
+                    const double l0 = 0.5 * (li + lo), z0 = q.z - q.bank * l0 - 1.0;
+                    wp.push_back({P(q, li, q.z - q.bank * li - 0.05), P(q, li, top), P(q, lo, top), P(q, lo, bot), P(q, l0, z0), std::abs(lo - li), top - z0});
                 }
                 for (size_t m = 0; m + 1 < wp.size(); ++m) {
                     const WP &a = wp[m], &b = wp[m + 1];
                     B.quad(a.outB, b.outB, b.outT, a.outT, wingDark);  // outer face
                     B.quad(a.outT, b.outT, b.inT, a.inT, wingC);         // top
                     B.quad(a.inT, b.inT, b.inB, a.inB, wingC);           // face toward the road
+                    B.solid(a.base, b.base, 0.5 * (a.w + b.w), 0.5 * (a.h + b.h));
                 }
                 for (const WP* e : {&wp.front(), &wp.back()}) B.quad(e->inB, e->inT, e->outT, e->outB, wingC);  // ends
             }
@@ -1189,6 +1209,7 @@ void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T
             for (size_t e = 0; e + 1 < bar.size(); ++e)
                 B.quad(P(a + in * bar[e][0], bar[e][1]), P(b + in * bar[e][0], bar[e][1]), P(b + in * bar[e + 1][0], bar[e + 1][1]),
                        P(a + in * bar[e + 1][0], bar[e + 1][1]), e == 1 ? shade(cBarrier, 1.05) : cBarrier);
+            B.solid(P(a + in * 0.275, 0), P(b + in * 0.275, 0), 0.55, 0.85);
         }
         // Columns on a 14 m grid, 3 m in from the edge.
         Box bx;
@@ -1344,6 +1365,10 @@ void View3D::markStale(const Box& b) {
     };
     for (auto& [k, t] : tiles_)
         if (touches(k)) t.stale = true;
+    for (auto& [k, c] : physCells_) {
+        const double x = (double)(int32_t)(k >> 32) * kPhysCell, y = (double)(int32_t)(k & 0xffffffffu) * kPhysCell;
+        if (Box{{x - 2, y - 2}, {x + kPhysCell + 2, y + kPhysCell + 2}}.overlaps(b)) ++c.ver;
+    }
     for (auto& [k, dirty] : requested_)
         if (touches(k)) dirty = true;
     markTreesStale(b);
@@ -1762,6 +1787,7 @@ void View3D::shutdown() {
     if (roadPipe_) SDL_ReleaseGPUGraphicsPipeline(d, roadPipe_);
     if (lampPipe_) SDL_ReleaseGPUGraphicsPipeline(d, lampPipe_);
     if (lanesMesh_.vb) gpu_->releaseBuffer(lanesMesh_.vb), lanesMesh_.vb = nullptr;
+    if (solidsMesh_.vb) gpu_->releaseBuffer(solidsMesh_.vb), solidsMesh_.vb = nullptr;
     if (roadWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, roadWirePipe_);
     if (waterPipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterPipe_);
     if (waterWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterWirePipe_);
@@ -1825,6 +1851,7 @@ void View3D::reset(bool terrain) {
     if (!stamps_.empty() || !sites_.empty()) {
         stamps_.clear();
         sites_.clear();
+        for (auto& [k, c] : physCells_) ++c.ver;
         for (auto& [k, t] : tiles_) t.stale = true;
         for (auto& [k, c] : treeCells_) c.stale = true;
         for (auto& [k, d] : treeRequested_) d = true;
@@ -2149,9 +2176,12 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 m.oy = bounds.lo.y;
                 Builder B{data, m.ox, m.oy};
                 B.lamps = &lamps;
+                std::vector<Builder::Solid> sol;
+                if (physOn) B.solids = &sol;
                 std::shared_ptr<Stamp> st = std::move(jt->second.st);
                 stampJobs_.erase(jt);
                 build(B, *st);
+                setSolids(key, std::move(sol));
                 gpu_->releaseBuffer(m.vb);
                 m.vb = nullptr;
                 m.count = (uint32_t)(data.size() / 16);
@@ -2291,6 +2321,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
         const uint64_t h = hashCombine(goresSig_, signLegsSig_ ^ (uint64_t)roads.size() * 0x9E37);
         if (h != exitsSig_) exitsSig_ = h, exits_ = freewayExits(roads, intersections);
     }
+    if (physOn) updatePhysics(T, workers, cam.xy, roads, intersections);
     // The lane graph, for checking (rebuilt when the roads or junctions
     // change, at most every 30 frames), and its mesh round the camera.
     if (showLanes) {
@@ -2298,15 +2329,36 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
         for (const RoadRef& rr : roads) h = hashCombine(h, rr.key * 2 + (rr.road->finalized ? 1 : 0));
         for (const Intersection& ix : intersections)
             h = hashCombine(h, (uint64_t)std::llround(ix.pos.x * 10) ^ ((uint64_t)std::llround(ix.pos.y * 10) << 20) ^ ix.legs.size());
-        if (h != lanesSig_ && frame_ >= lanesBuilt_ + 30) {
-            const auto t0 = std::chrono::steady_clock::now();
-            std::vector<const Road*> rs;
-            for (const RoadRef& rr : roads) rs.push_back(rr.road);
-            lanes_ = buildLaneGraph(rs, intersections);
-            lanesSig_ = h, lanesBuilt_ = frame_, lanesAt_ = {1e30, 1e30};
-            if (std::getenv("RG_LANES")) {
-                std::printf("lanes: built in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-                reportLaneGraph(lanes_);
+        // (On a worker, from copies of the roads: each copied again only when it changes.)
+        if (h != lanesSig_ && !lanesInflight_ && frame_ >= lanesBuilt_ + 30) {
+            std::vector<std::shared_ptr<const Road>> rs;
+            for (const RoadRef& rr : roads) {
+                if (!rr.road->finalized) continue;
+                auto& c = laneRoads_[rr.key];
+                const uint64_t sg = roadSig(*rr.road);
+                if (!c.second || c.first != sg) c = {sg, std::make_shared<const Road>(*rr.road)};
+                rs.push_back(c.second);
+            }
+            lanesSig_ = h, lanesBuilt_ = frame_, lanesInflight_ = true;
+            workers.submit([this, rs = std::move(rs), ixs = intersections] {
+                const auto t0 = std::chrono::steady_clock::now();
+                std::vector<const Road*> ptrs;
+                for (const auto& r : rs) ptrs.push_back(r.get());
+                auto g = std::make_shared<LaneGraph>(buildLaneGraph(ptrs, ixs));
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::lock_guard lk(mx_);
+                lanesDone_ = std::move(g), lanesMs_ = ms;
+            });
+        }
+        {
+            std::shared_ptr<LaneGraph> g;
+            {
+                std::lock_guard lk(mx_);
+                g.swap(lanesDone_);
+            }
+            if (g) {
+                lanes_ = std::move(*g), lanesInflight_ = false, lanesAt_ = {1e30, 1e30};
+                if (std::getenv("RG_LANES")) std::printf("lanes: built in %.1f ms (on a worker)\n", lanesMs_), reportLaneGraph(lanes_);
             }
         }
         if (dist(cam.xy, lanesAt_) > 800.0) buildLanesMesh(), lanesAt_ = cam.xy;
@@ -2464,12 +2516,15 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 if (L.stampSig != s || !polesReady || !canBuild()) { ++meshesWanted_; continue; }
                 std::vector<uint8_t> data, wires, panels;
                 Builder B{data, rb.lo.x, rb.lo.y};
+                std::vector<Builder::Solid> sol;
+                if (physOn && lod == 0) B.solids = &sol;
                 buildRoad(rd, T, earthworks, B, cl, *L.st, gores_, legs, exits, panels, lod);
                 if (pk != kNoPoles) {
                     buildPoles(*L.poles, B, lod);
                     buildWires(*L.poles, wires, B.ox, B.oy, lod);
                 }
                 if (fk && L.fences) buildFences(*L.fences, B, lod);
+                if (lod == 0) setSolids(hashCombine(rr.key, 0x5011Dull), std::move(sol));
                 cutIntoCells(data, 16, 48, B.ox, B.oy, [&](uint64_t ck) { return meshKey(lod, ck); }, L.cells[lod], 0);
                 cutIntoCells(wires, sizeof(WireVtx), 6 * sizeof(WireVtx), B.ox, B.oy, [&](uint64_t ck) { return wireKey(lod, ck); }, L.wcells[lod], 1);
                 cutIntoCells(panels, sizeof(SignVtx), 3 * sizeof(SignVtx), B.ox, B.oy, [&](uint64_t ck) { return signKey(lod, ck); }, L.scells[lod], 2);
@@ -2560,7 +2615,10 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 std::vector<uint8_t> data;
                 m.ox = bb.lo.x, m.oy = bb.lo.y;
                 Builder B{data, m.ox, m.oy};
+                std::vector<Builder::Solid> sol;
+                if (physOn && want == 0) B.solids = &sol;
                 buildBridge(rd, T, B, b, want, goreSpans(rd, gores_), w0, w1, &cl);
+                if (want == 0) setSolids(base, std::move(sol));
                 gpu_->releaseBuffer(m.vb);
                 m.vb = nullptr;
                 m.count = (uint32_t)(data.size() / 16);
@@ -2622,6 +2680,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
         else replanSites();
     }
     if (showLanes && lanesMesh_.vb) drawList_.push_back(&lanesMesh_);
+    if (solidsMesh_.vb) drawList_.push_back(&solidsMesh_);
     // --- select terrain nodes (and note the tiles still missing)
     nodes_.clear();
     want_.clear();
@@ -2653,44 +2712,13 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
             workers.submit([this, k, spc, ox, oy, T = T, gen = gen_, st = std::move(st), sites = std::move(sites), ew = earthworks] {
                 TileResult res{gen, k, std::vector<float>((size_t)kTileRes * kTileRes), std::vector<float>((size_t)kTileRes * kTileRes),
                                {}, {}, 1e30f, -1e30f, false, {}, {}, {}, {}};
-                for (int j = 0; j < kTileRes; ++j)
-                    for (int i = 0; i < kTileRes; ++i) {
-                        double cs;
-                        const size_t q = (size_t)j * kTileRes + i;
-                        res.h[q] = (float)T.sample(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, &cs);
-                        res.forest[q] = (float)woodsField(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, cs, T.seed);
-                    }
-                const std::vector<float> nat = res.h, natForest = res.forest;
-                std::vector<float> prio(res.h.size(), 1e30f);
-                std::vector<float> influence(res.h.size(), 0.0f);  // how much any stamp shapes each sample (0..1)
-                // (The forest channel stays natural: it's the ground's woods
-                // floor, whose grass runs up to the road. The stamps' and
-                // sites' clearing is for trees, which aren't drawn yet.)
-                std::vector<float> cleared = res.forest;
-                for (const auto& sp : st) applyStamp(*sp, ew, res.h, cleared, kTileRes, kTileRes, ox - kBorder * spc, oy - kBorder * spc, spc, &prio, true, &influence);
-                // Inside a grading site its solution replaces the stamps.
-                for (const auto& site : sites)
-                    for (int j = 0; j < kTileRes; ++j)
-                        for (int i = 0; i < kTileRes; ++i) {
-                            float dz, woods;
-                            if (!site->sample(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, dz, woods)) continue;
-                            const size_t q = (size_t)j * kTileRes + i;
-                            res.h[q] = nat[q] + dz;
-                            cleared[q] = natForest[q] * woods;
-                        }
-                std::vector<uint8_t> inSiteAny(res.h.size(), 0);
-                {  // ... but tunnels there are still buried
-                    std::vector<uint8_t>& inSite = inSiteAny;
-                    bool anySite = false;
-                    for (const auto& site : sites)
-                        for (int j = 0; j < kTileRes; ++j)
-                            for (int i = 0; i < kTileRes; ++i) {
-                                float dz, woods;
-                                if (site->sample(ox + (i - kBorder) * spc, oy + (j - kBorder) * spc, dz, woods)) inSite[(size_t)j * kTileRes + i] = 1, anySite = true;
-                            }
-                    if (anySite)
-                        for (const auto& sp : st) coverTunnels(*sp, res.h, kTileRes, kTileRes, ox - kBorder * spc, oy - kBorder * spc, spc, &inSite, &influence);
-                }
+                GroundGrid gg;
+                groundGrid(T, ew, st, sites, kTileRes, kTileRes, ox - kBorder * spc, oy - kBorder * spc, spc, gg);
+                res.h = std::move(gg.h);
+                res.forest = gg.forest;
+                const std::vector<float>& natForest = gg.forest;
+                const std::vector<float>& cleared = gg.cleared;
+                const std::vector<float>& influence = gg.influence;
                 // The slope at each sample (central differences; one-sided at
                 // the tile's edge, which no pixel reaches), as half floats:
                 // terrain.frag's normals, blended between samples.
@@ -3479,6 +3507,277 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
             SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
         }
     }
+}
+
+}  // namespace rg
+
+namespace rg {
+
+namespace {
+bool insidePoly(const std::vector<V2>& poly, V2 p) {
+    bool in = false;
+    for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++)
+        if ((poly[i].y > p.y) != (poly[j].y > p.y) && p.x < (poly[j].x - poly[i].x) * (p.y - poly[i].y) / (poly[j].y - poly[i].y) + poly[i].x) in = !in;
+    return in;
+}
+uint64_t physKey(int64_t x, int64_t y) { return ((uint64_t)(uint32_t)(int32_t)x << 32) | (uint32_t)(int32_t)y; }
+}  // namespace
+
+void View3D::setSolids(uint64_t group, std::vector<Builder::Solid>&& v) {
+    if (!physOn) return;
+    auto& g = solids_[group];
+    for (auto& [c, list] : g) solidsDirty_.insert(c);
+    g.clear();
+    for (const Builder::Solid& s : v) {
+        const double mx = 0.5 * (s.a.x + s.b.x), my = 0.5 * (s.a.y + s.b.y);
+        const uint64_t c = physKey((int64_t)std::floor(mx / kPhysCell), (int64_t)std::floor(my / kPhysCell));
+        g[c].push_back({{s.a.x, s.a.y, s.a.z}, {s.b.x, s.b.y, s.b.z}, s.w, s.h});
+        solidsDirty_.insert(c);
+    }
+    if (g.empty()) solids_.erase(group);
+}
+
+void View3D::updatePhysics(const Terrain& T, Workers& workers, V2 focus, const std::vector<RoadRef>& roads,
+                           const std::vector<Intersection>& ixs) {
+    if (!phys_) phys_ = std::make_unique<Physics>();
+    std::vector<PhysDone> done;
+    {
+        std::lock_guard lk(mx_);
+        done.swap(physDone_);
+    }
+    for (PhysDone& d : done) {
+        auto it = physCells_.find(d.key);
+        if (it == physCells_.end()) continue;
+        it->second.inflight = false;
+        if (d.ver != it->second.ver) continue;  // (changed since: made again)
+        phys_->addCell(d.key, std::move(d.cell));
+        if (!it->second.loaded) solidsDirty_.insert(d.key);
+        it->second.loaded = d.ver;
+        physMs_ += d.ms, ++physBuilt_, physTris_ += d.tris;
+    }
+    const int64_t fx = (int64_t)std::floor(focus.x / kPhysCell), fy = (int64_t)std::floor(focus.y / kPhysCell);
+    // Far cells go (with a cell's slack).
+    for (auto it = physCells_.begin(); it != physCells_.end();) {
+        const int64_t x = (int32_t)(it->first >> 32), y = (int32_t)(it->first & 0xffffffffu);
+        if (!it->second.inflight && std::max(std::abs(x - fx), std::abs(y - fy)) > physRadius + 1)
+            phys_->removeCell(it->first), phys_->setSolids(it->first, {}), it = physCells_.erase(it);
+        else ++it;
+    }
+    // The things standing in cells whose solids changed (in cells there are).
+    const auto tS = std::chrono::steady_clock::now();
+    const bool anyDirty = !solidsDirty_.empty();
+    for (auto it = solidsDirty_.begin(); it != solidsDirty_.end();) {
+        auto c = physCells_.find(*it);
+        if (c == physCells_.end() || !c->second.loaded) {
+            it = solidsDirty_.erase(it);  // (when it comes: its solids then)
+            continue;
+        }
+        std::vector<PhysBox> boxes;
+        for (auto& [g, cells] : solids_)
+            if (auto j = cells.find(*it); j != cells.end()) boxes.insert(boxes.end(), j->second.begin(), j->second.end());
+        phys_->setSolids(*it, boxes);
+        physSolids_ += boxes.size();
+        it = solidsDirty_.erase(it);
+        solidsShown_ = false;
+    }
+    if (anyDirty) physSolidMs_ = std::max(physSolidMs_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tS).count());
+    // Solids far off are let go (their roads are built again on the way back).
+    if (frame_ % 300 == 0)
+        for (auto it = solids_.begin(); it != solids_.end();) {
+            bool near = false;
+            for (auto& [ck, list] : it->second) {
+                const int64_t x = (int32_t)(ck >> 32), y = (int32_t)(ck & 0xffffffffu);
+                near |= std::max(std::abs(x - fx), std::abs(y - fy)) <= 40;
+            }
+            it = near ? std::next(it) : solids_.erase(it);
+        }
+    static const bool showSolids = std::getenv("RG_SOLIDS") != nullptr;
+    if (showSolids && !solidsShown_) {  // (the boxes as drawn, a little proud, red)
+        solidsShown_ = true;
+        std::vector<uint8_t> data;
+        Builder B{data, focus.x, focus.y};
+        const uint32_t red = col(230, 30, 30);
+        for (auto& [g, cells] : solids_)
+            for (auto& [ck, list] : cells) {
+                if (!physCells_.count(ck)) continue;
+                for (const PhysBox& b : list) {
+                    V2 u{b.b.x - b.a.x, b.b.y - b.a.y};
+                    double len = length(u);
+                    if (len < 1e-3) u = {1, 0}, len = b.w;
+                    else u = u * (1.0 / len);
+                    const V2 v{-u.y, u.x};
+                    const double hw = 0.5 * b.w + 0.02;
+                    const P3 a{b.a.x, b.a.y, b.a.z}, c{b.b.x, b.b.y, b.b.z};
+                    const bool post = dist(V2{b.a.x, b.a.y}, V2{b.b.x, b.b.y}) < 1e-3;
+                    const P3 e0 = post ? P3{a.x - u.x * 0.5 * b.w, a.y - u.y * 0.5 * b.w, a.z} : a, e1 = post ? P3{a.x + u.x * 0.5 * b.w, a.y + u.y * 0.5 * b.w, a.z} : c;
+                    P3 q[8];
+                    for (int i = 0; i < 8; ++i) {
+                        const P3& e = (i & 1) ? e1 : e0;
+                        const double sv = (i & 2) ? hw : -hw;
+                        q[i] = {e.x + v.x * sv, e.y + v.y * sv, e.z + ((i & 4) ? b.h + 0.02 : 0.0)};
+                    }
+                    B.quad(q[0], q[1], q[3], q[2], red), B.quad(q[4], q[5], q[7], q[6], red);
+                    B.quad(q[0], q[1], q[5], q[4], red), B.quad(q[2], q[3], q[7], q[6], red);
+                    B.quad(q[0], q[2], q[6], q[4], red), B.quad(q[1], q[3], q[7], q[5], red);
+                }
+            }
+        if (solidsMesh_.vb) gpu_->releaseBuffer(solidsMesh_.vb), solidsMesh_.vb = nullptr;
+        solidsMesh_.count = (uint32_t)(data.size() / 16);
+        if (solidsMesh_.count) {
+            solidsMesh_.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
+            gpu_->uploadBuffer(solidsMesh_.vb, data.data(), (uint32_t)data.size());
+        }
+        solidsMesh_.ox = B.ox, solidsMesh_.oy = B.oy;
+        solidsMesh_.bounds = Box{{focus.x - 400, focus.y - 400}, {focus.x + 400, focus.y + 400}};
+        solidsMesh_.zmin = -1000, solidsMesh_.zmax = 9000;
+    }
+    for (int64_t y = fy - physRadius; y <= fy + physRadius; ++y)
+        for (int64_t x = fx - physRadius; x <= fx + physRadius; ++x) {
+            const uint64_t key = physKey(x, y);
+            PhysCellState& c = physCells_[key];
+            if (c.inflight || c.loaded == c.ver) continue;
+            const Box cb{{x * kPhysCell, y * kPhysCell}, {(x + 1) * kPhysCell, (y + 1) * kPhysCell}};
+            std::vector<std::shared_ptr<const Stamp>> st;
+            std::vector<std::shared_ptr<const Site>> sites;
+            for (auto& [sk, sp] : stamps_)
+                if (sp->box.overlaps(cb.expanded(4))) st.push_back(sp);
+            for (auto& [sk, ss] : sites_)
+                if (ss.site && ss.box.expanded(16).overlaps(cb)) sites.push_back(ss.site);
+            c.inflight = true;
+            workers.submit([this, key, x, y, ver = c.ver, T = T, ew = earthworks, st = std::move(st), sites = std::move(sites)] {
+                const auto t0 = std::chrono::steady_clock::now();
+                size_t tris = 0;
+                PhysCellPtr cell = makePhysCell(T, ew, st, sites, x, y, &tris);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::lock_guard lk(mx_);
+                physDone_.push_back({key, ver, std::move(cell), ms, tris});
+            });
+        }
+    // (Checked once everything round has been quiet a while: the roads come in over many frames.)
+    physQuiet_ = pendingMeshes() == 0 && !stamps_.empty() ? physQuiet_ + 1 : 0;
+    if (std::getenv("RG_PHYS") && !physChecked_ && physQuiet_ > 240) physChecked_ = true, checkPhysics(focus, roads, ixs);
+}
+
+// Raycasts onto the roads round the focus (lane centres, every 5 m, away
+// from junctions) against their surface heights; spheres dropped onto them.
+void View3D::checkPhysics(V2 focus, const std::vector<RoadRef>& roads, const std::vector<Intersection>& ixs) {
+    std::printf("phys: %zu cells, built in %.1f ms each (%zu tris each)\n", phys_->cells(), physMs_ / std::max<size_t>(physBuilt_, 1),
+                physTris_ / std::max<size_t>(physBuilt_, 1));
+    // (Inside the cells there are, a few metres in.)
+    const int64_t fx = (int64_t)std::floor(focus.x / kPhysCell), fy = (int64_t)std::floor(focus.y / kPhysCell);
+    const Box in{{(fx - physRadius) * kPhysCell + 4, (fy - physRadius) * kPhysCell + 4},
+                 {(fx + physRadius + 1) * kPhysCell - 4, (fy + physRadius + 1) * kPhysCell - 4}};
+    struct Pt { PhysVec p; double z; uint8_t kind; };
+    std::vector<Pt> pts;
+    for (const RoadRef& rr : roads) {
+        const Road& r = *rr.road;
+        if (!r.finalized || r.pts.size() < 2) continue;
+        const double len = (r.pts.size() - 1) * r.step;
+        for (double s = 0; s <= len; s += 5.0) {
+            const Sta a = staAt(r, s);
+            if (!in.contains(a.p)) continue;
+            bool near = false;
+            for (const Intersection& ix : ixs) near |= dist(ix.pos, a.p) < 45.0;
+            if (near) continue;
+            for (int sd = 0; sd < 2; ++sd) {
+                if (r.xs.side[sd].empty()) continue;
+                const double lat = 0.5 * (edgeLat(r, sd, 0, s) + edgeLat(r, sd, 1, s));
+                const V2 q = a.p + a.n * lat;
+                pts.push_back({{q.x, q.y, 0}, surfaceZ(r, s, lat), a.kind});
+            }
+        }
+    }
+    const size_t roadPts = pts.size();
+    // Junction pads: on a 3 m grid inside their outlines (off a roundabout's island).
+    for (auto& [k, sp] : stamps_) {
+        if (!sp->pad() || !sp->box.overlaps(in)) continue;
+        const double rin = sp->ringRadius > 0 ? sp->ringRadius - sp->ringWidth + 0.5 : 0.0;
+        for (double y = sp->core.lo.y; y <= sp->core.hi.y; y += 3.0)
+            for (double x = sp->core.lo.x; x <= sp->core.hi.x; x += 3.0) {
+                const V2 q{x, y};
+                if (!in.contains(q) || !insidePoly(sp->outline, q) || (rin > 0 && dist(q, sp->padPos) < rin)) continue;
+                bool island = false;  // (a splitter island stands proud of the pad)
+                for (const auto& sl : sp->splitters) island |= sl.size() >= 3 && insidePoly(sl, q);
+                if (island) continue;
+                pts.push_back({{x, y, 0}, padHeight(*sp, q), 9});
+            }
+    }
+    {
+        int nb = 0, nt = 0;
+        for (const Pt& p : pts) nb += p.kind == kBridge, nt += p.kind == kTunnel;
+        std::printf("phys: %zu points on lanes (%d on bridges, %d in tunnels), %zu on junctions\n", roadPts, nb, nt, pts.size() - roadPts);
+    }
+    int miss = 0, over5 = 0, over15 = 0;
+    double sum = 0, worst = 0;
+    PhysVec worstAt;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const Pt& p : pts) {
+        PhysVec hit, nrm;
+        if (!phys_->raycast({p.p.x, p.p.y, p.z + 2.5}, {0, 0, -5}, hit, nrm)) {
+            if (miss++ < 6) std::printf("phys: missed at (%.1f, %.1f) z %.2f (%s)\n", p.p.x, p.p.y, p.z, p.kind == kBridge ? "bridge" : p.kind == kTunnel ? "tunnel" : p.kind == 9 ? "junction" : "ground");
+            continue;
+        }
+        const double e = std::abs(hit.z - p.z);
+        sum += e, over5 += e > 0.05, over15 += e > 0.15;
+        if (e > worst) worst = e, worstAt = {p.p.x, p.p.y, hit.z - p.z};
+        if (e > 0.15 && over15 <= 6) {
+            std::printf("phys: off by %+.2f at (%.1f, %.1f) (%s)\n", hit.z - p.z, p.p.x, p.p.y, p.kind == kBridge ? "bridge" : p.kind == kTunnel ? "tunnel" : p.kind == 9 ? "junction" : "ground");
+        }
+    }
+    const double rayUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / std::max<size_t>(pts.size(), 1);
+    std::printf("phys: %zu rays onto lanes (%.2f us each): %d missed, error mean %.3f m, worst %.3f m at (%.0f, %.0f) (%+.2f), over 5 cm %d, over 15 cm %d\n",
+                pts.size(), rayUs, miss, sum / std::max<size_t>(pts.size() - miss, 1), worst, worstAt.x, worstAt.y, worstAt.z, over5, over15);
+    // Sideways from the lanes on bridges, at half a metre: into the parapets
+    // (how far past the paved edge).
+    {
+        std::printf("phys: %zu solids in the cells; handing a frame's over took at most %.2f ms\n", physSolids_, physSolidMs_);
+        int n = 0, hits = 0;
+        double past = 0, pastMax = -1e30, pastMin = 1e30;
+        for (const RoadRef& rr : roads) {
+            const Road& r = *rr.road;
+            if (!r.finalized || r.pts.size() < 2) continue;
+            for (double s = 0; s <= (r.pts.size() - 1) * r.step; s += 5.0) {
+                const Sta a = staAt(r, s);
+                if (a.kind != kBridge || !in.contains(a.p)) continue;
+                bool near = false;
+                for (const Intersection& ix : ixs) near |= dist(ix.pos, a.p) < 60.0;
+                if (near) continue;
+                for (int sd = 0; sd < 2; ++sd) {
+                    const double e = sd == 0 ? -r.xs.pavedEdge(0, s) : r.xs.pavedEdge(1, s);  // signed paved edge
+                    const double lat = 0.5 * e;
+                    const V2 q = a.p + a.n * lat, dir = a.n * (sd == 0 ? -1.0 : 1.0);
+                    PhysVec hit, nrm;
+                    ++n;
+                    if (phys_->raycast({q.x, q.y, surfaceZ(r, s, lat) + 0.5}, {dir.x * 20, dir.y * 20, 0}, hit, nrm)) {
+                        ++hits;
+                        const double d = dist(V2{hit.x, hit.y}, q) - std::abs(e - lat);
+                        past += d, pastMax = std::max(pastMax, d), pastMin = std::min(pastMin, d);
+                        if (d < -0.5) std::printf("phys:   hit %.2f m short at (%.1f, %.1f) z %+.2f over the lane\n", -d, hit.x, hit.y, hit.z - surfaceZ(r, s, lat));
+                    }
+                }
+            }
+        }
+        std::printf("phys: %d rays off bridges' lanes: %d hit something, past the paved edge by %.2f m (%.2f .. %.2f)\n", n, hits,
+                    past / std::max(hits, 1), hits ? pastMin : 0.0, hits ? pastMax : 0.0);
+    }
+    // Boxes (a metre square) dropped from a metre up, settled for 3 s.
+    std::vector<std::pair<int, const Pt*>> balls;
+    for (size_t k = 0; k < pts.size() && balls.size() < 64; k += std::max<size_t>(pts.size() / 64, 1))
+        balls.push_back({phys_->addBox({pts[k].p.x, pts[k].p.y, pts[k].z + 1.0 + 0.25}, {0.5, 0.5, 0.25}, 10.0), &pts[k]});
+    const auto t1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 180; ++i) phys_->step(1.0 / 60.0);
+    const double stepUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() / 180;
+    int fell = 0;
+    double dmax = 0, dsum = 0;
+    for (auto& [b, p] : balls) {
+        const PhysVec q = phys_->position(b);
+        const double d = q.z - 0.25 - p->z;
+        if (d < -0.5) ++fell;
+        else dsum += std::abs(d), dmax = std::max(dmax, std::abs(d));
+        phys_->removeBody(b);
+    }
+    std::printf("phys: %zu boxes dropped: %d fell through, resting error mean %.3f m, worst %.3f m; a step %.0f us\n", balls.size(), fell,
+                dsum / std::max<size_t>(balls.size() - fell, 1), dmax, stepUs);
 }
 
 }  // namespace rg

@@ -63,6 +63,25 @@ target_link_libraries(imgui_lib PUBLIC SDL3::SDL3)
 FetchContent_Declare(stb URL https://github.com/nothings/stb/archive/21866938dc8288aec83f31bb02e655a0d3847cd7.tar.gz SOURCE_SUBDIR none)
 FetchContent_Declare(tinyexr URL https://github.com/syoyo/tinyexr/archive/refs/tags/v1.0.12.tar.gz SOURCE_SUBDIR none)
 FetchContent_MakeAvailable(stb tinyexr)
+
+# Jolt Physics (MIT): vehicles' collisions with the ground, roads and things
+# by them. Double precision: the world spans a couple of hundred km.
+set(DOUBLE_PRECISION ON CACHE BOOL "" FORCE)
+set(TARGET_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+set(TARGET_HELLO_WORLD OFF CACHE BOOL "" FORCE)
+set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
+set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
+set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
+set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)
+set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
+set(PROFILER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+set(DEBUG_RENDERER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(ENABLE_OBJECT_STREAM OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(JoltPhysics URL https://github.com/jrouwe/JoltPhysics/archive/refs/tags/v5.5.0.tar.gz SOURCE_SUBDIR Build)
+FetchContent_MakeAvailable(JoltPhysics)
 add_library(miniz_lib STATIC ${tinyexr_SOURCE_DIR}/deps/miniz/miniz.c)
 target_include_directories(miniz_lib PUBLIC ${tinyexr_SOURCE_DIR}/deps/miniz)
 
@@ -85,6 +104,8 @@ add_executable(roadgen
   src/headlights.cpp
   src/signals.cpp
   src/lanegraph.cpp
+  src/ground.cpp
+  src/physics.cpp
   src/windlines.cpp
   src/taa.cpp
   src/bridges.cpp
@@ -102,7 +123,7 @@ add_executable(roadgen
   src/intersections.cpp
   src/interchanges.cpp
   src/terrain_image.cpp)
-target_link_libraries(roadgen PRIVATE imgui_lib miniz_lib SDL3::SDL3 glslang glslang-default-resource-limits spirv-cross-msl spirv-cross-glsl spirv-cross-core)
+target_link_libraries(roadgen PRIVATE Jolt imgui_lib miniz_lib SDL3::SDL3 glslang glslang-default-resource-limits spirv-cross-msl spirv-cross-glsl spirv-cross-core)
 target_include_directories(roadgen PRIVATE ${glslang_SOURCE_DIR} ${stb_SOURCE_DIR} ${tinyexr_SOURCE_DIR})
 target_compile_definitions(roadgen PRIVATE RG_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders" RG_ASSET_DIR="${CMAKE_SOURCE_DIR}/assets")
 target_compile_options(roadgen PRIVATE -Wall -Wextra)

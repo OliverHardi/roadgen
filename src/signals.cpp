@@ -214,6 +214,8 @@ void buildSignals(const Intersection& ix, const Stamp& st, Builder& B, std::vect
         // Footing, pole, arm.
         box(B, v3(pole, zBase - 0.05), f, v3(left, 0), 0.35, 0.35, 0.3, concrete);
         tube(B, v3(pole, zBase - 0.3), v3(pole, zArm + 0.6), 0.16, 0.12, 8, steel);
+        B.solid({pole.x, pole.y, zBase - 0.3}, {pole.x, pole.y, zBase - 0.3}, 0.7, 0.55);           // (solid: the footing,
+        B.solid({pole.x, pole.y, zBase - 0.3}, {pole.x, pole.y, zBase - 0.3}, 0.3, zArm + 0.9 - zBase);  //  the pole)
         const double armEnd = lo + (hi - lo) * 0.5 / n - 0.5;
         tube(B, v3(pole, zArm), v3(at(armEnd, pa), zArm + 0.15), 0.1, 0.055, 6, steel);
         for (int k = 0; k < n; ++k) {

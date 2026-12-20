@@ -38,6 +38,15 @@ struct Builder {
     double ox, oy;
     size_t bridgeVerts = 0;  // of these, bridges' (abutments)
     std::vector<uint8_t>* lamps = nullptr;  // junctions: their signals' lit lenses (LampVtx, signals.hpp)
+    // Collision: solid boxes standing on the line a..b (its bottom's centre
+    // line, world coordinates), w across and h up; a == b: w x w (posts).
+    // Only what something driving could hit (barriers, rails, walls, posts,
+    // poles), as plain boxes; set when the full detail is built.
+    struct Solid { P3 a, b; float w, h; };
+    std::vector<Solid>* solids = nullptr;
+    void solid(const P3& a, const P3& b, double w, double h) {
+        if (solids) solids->push_back({a, b, (float)w, (float)h});
+    }
     void vert(const P3& p, uint32_t c) {
         const float v[3] = {(float)(p.x - ox), (float)(p.y - oy), (float)p.z};
         const size_t n = out.size();

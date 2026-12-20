@@ -719,6 +719,10 @@ void archBridge(const Ctx& C, const BridgeRun& br, bool stone) {
             }
             const double in = 0.15;  // the parapet's inner face, in from the paved edge
             auto pin = [&](double s) { return C.edge(sd, s) - in; };
+            for (size_t k = 0; k + 1 < ss.size(); ++k) {  // (solid: the parapet, a metre high)
+                const double a = ss[k], b = ss[k + 1], ma = 0.5 * (pin(a) + lat(sd, a)), mb = 0.5 * (pin(b) + lat(sd, b));
+                B.solid(C.W(a, sd * ma, D(a, ma)), C.W(b, sd * mb, D(b, mb)), std::max(0.3, lat(sd, a) - pin(a)), 1.0);
+            }
             if (stone) {
                 const double hP = 0.95;
                 face(B, [&](double u, double z) { return C.W(u, sd * lat(sd, u), z); }, pa, pb, [&](double s) { return D(s, lat(sd, s)) - 0.05; },
@@ -865,6 +869,11 @@ void trussBridge(const Ctx& C, const BridgeRun& br, double w0, double w1) {
                 member(B, C.W(a, ta, C.deck(a, ta) - 0.55), C.W(b, tb, C.deck(b, tb) - 0.55), 0.25, 0.5, P3{0, 0, 1}, steelDark);
             }
         }
+        // (Solid: the trusses' sides along the deck's edges, over head height.)
+        for (int k = 0; k < np; ++k) {
+            const double a = sAt(k), b = sAt(k + 1);
+            for (int sd : {-1, 1}) B.solid(C.W(a, sd * lt(sd, a), C.deck(a, sd * lt(sd, a))), C.W(b, sd * lt(sd, b), C.deck(b, sd * lt(sd, b))), 0.5, 2.5);
+        }
         // Over the top: struts at each top joint, cross bracing between;
         // portals at the ends (strut, plate, knee braces).
         for (int k = 1; k < np; ++k) member(B, Tn(-1, k), Tn(1, k), 0.35, 0.45, P3{0, 0, 1}, steel);
@@ -962,6 +971,7 @@ void girderBridge(const Ctx& C, const BridgeRun& br, const std::vector<GoreSpan>
             for (size_t e = 0; e + 1 < bar.size(); ++e)
                 quad(Q(a, la + dir * bar[e][0], bar[e][1]), Q(b, lb + dir * bar[e][0], bar[e][1]), Q(b, lb + dir * bar[e + 1][0], bar[e + 1][1]),
                      Q(a, la + dir * bar[e + 1][0], bar[e + 1][1]), e == 1 ? shade(cBarrier, 1.05) : cBarrier);
+            B.solid(Q(a, la + dir * 0.275, 0), Q(b, lb + dir * 0.275, 0), 0.55, 0.85);
         }
     };
     edgeRun([&](double s) { return Lb(1, s); }, -1, 1);

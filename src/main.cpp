@@ -4212,7 +4212,7 @@ void App::run() {
         }
 
         const bool idle = frame_ > 5 && issued == 0 && missing_ == 0 && terrInflight_ == 0 && roadInflight_ == 0 &&
-                          (!view3d_ || (v3_.pendingTiles() == 0 && v3_.pendingMeshes() == 0));
+                          (!view3d_ || (v3_.pendingTiles() == 0 && v3_.pending() == 0));
         if (!opt_.shot.empty() && idle && opt_.select && selected_ < 0 && !roads_.empty()) {
             double best = 1e300;
             const V2 focus = view3d_ ? v3_.cam.xy : center_;
