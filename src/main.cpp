@@ -299,6 +299,13 @@ private:
     double viewW_ = 1, viewH_ = 1;
     bool dragging_ = false;
     double flySpeed_ = 120;  // m/s in the 3D view
+    // Driving (C in the 3D view): the car, the chase camera's own heading.
+    bool driving_ = false;
+    double chaseYaw_ = 0, chaseOrbit_ = 0, steer_ = 0;
+    void enterCar();
+    void driveInput(double dt);
+    void driveChase(double dt);
+    double driveT_ = 0;  // (RG_DRIVE: driven so far; -1: done)
     uint64_t shotStatusMs_ = 0;
     std::atomic<uint64_t> panBeat_{0};
     double dragDist_ = 0;
@@ -3155,6 +3162,9 @@ void App::toggle3D() {
         v3_.cam.pitch = -20 * M_PI / 180;
     } else {
         center_ = v3_.cam.xy;
+        if (driving_)
+            if (Physics* ph = v3_.physics()) ph->removeCar();
+        driving_ = false;
     }
 }
 
@@ -3171,6 +3181,7 @@ void App::input3D() {
     if (io.WantCaptureKeyboard) return;
     const double dt = std::min(0.1, (double)io.DeltaTime), v = flySpeed_ * (ImGui::IsKeyDown(ImGuiKey_LeftShift) ? 5.0 : 1.0) * dt;
     const V2 fwd{std::cos(c.yaw), std::sin(c.yaw)}, right{fwd.y, -fwd.x};
+    const struct { double x, y, z; } from{c.xy.x, c.xy.y, c.z};
     const double cp = std::cos(c.pitch), sp = std::sin(c.pitch);
     if (ImGui::IsKeyDown(ImGuiKey_W)) { c.xy += fwd * (v * cp); c.z += v * sp; }
     if (ImGui::IsKeyDown(ImGuiKey_S)) { c.xy -= fwd * (v * cp); c.z -= v * sp; }
@@ -3178,14 +3189,127 @@ void App::input3D() {
     if (ImGui::IsKeyDown(ImGuiKey_A)) c.xy -= right * v;
     if (ImGui::IsKeyDown(ImGuiKey_E)) c.z += v;
     if (ImGui::IsKeyDown(ImGuiKey_Q)) c.z -= v;
-    c.z = std::max(c.z, std::max(T_.height(c.xy.x, c.xy.y), T_.water(c.xy.x, c.xy.y)) + 1.5);
+    // Against the world as it's built (the collision cells round the
+    // camera): a 1 m ball slides along what it meets. Where those aren't in
+    // yet (flying fast, or high), over the bare terrain and the water.
+    Physics* ph = v3_.physics();
+    const bool cellHere = ph && ph->hasCell(physCellKey(c.xy.x, c.xy.y)) && ph->hasCell(physCellKey(from.x, from.y));
+    if (cellHere && from.z < c.z + 400.0) {
+        const PhysVec p = ph->slideSphere({from.x, from.y, from.z}, {c.xy.x - from.x, c.xy.y - from.y, c.z - from.z}, 1.0);
+        c.xy = {p.x, p.y}, c.z = p.z;
+    } else {
+        c.z = std::max(c.z, std::max(T_.height(c.xy.x, c.xy.y), T_.water(c.xy.x, c.xy.y)) + 1.5);
+    }
+    c.z = std::max(c.z, T_.water(c.xy.x, c.xy.y) + 1.0);
+}
+
+// Into the car: on the nearest road's first lane (within 300 m), heading
+// along it the way the camera looks; else where the camera looks down to.
+void App::enterCar() {
+    Physics* ph = v3_.physics();
+    if (!ph) return;
+    Camera3D& c = v3_.cam;
+    const V2 look{std::cos(c.yaw), std::sin(c.yaw)};
+    double best = 300.0;
+    PhysVec at{c.xy.x, c.xy.y, c.z};
+    double yaw = c.yaw;
+    bool onRoad = false;
+    for (const RoadEntry& e : roads_) {
+        const Road& r = e.road;
+        if (!r.finalized || r.pts.size() < 2 || !r.bounds.expanded(best).contains(c.xy)) continue;
+        for (size_t k = 0; k + 1 < r.pts.size(); ++k) {
+            const double d = distToSegment(c.xy, r.pts[k], r.pts[k + 1]);
+            if (d >= best) continue;
+            const double s = k * r.step;
+            const Sta q = staAt(r, s);
+            const V2 t{q.n.y, -q.n.x};  // (along +s)
+            const int sd = dot(t, look) >= 0 ? 0 : 1;
+            if (r.xs.side[sd].empty()) continue;
+            const double lat = edgeLat(r, sd, 1, s) + (sd == 0 ? 1.0 : -1.0) * 1.8;  // a lane's middle, in from its right edge
+            const V2 p = q.p + q.n * lat;
+            best = d, onRoad = true;
+            at = {p.x, p.y, surfaceZ(r, s, lat)};
+            yaw = std::atan2(sd == 0 ? t.y : -t.y, sd == 0 ? t.x : -t.x);
+        }
+    }
+    if (!onRoad) {
+        PhysVec hit, n;
+        if (!ph->raycast({c.xy.x, c.xy.y, c.z}, {0, 0, -2000}, hit, n)) return;
+        at = hit;
+    }
+    ph->placeCar(at, yaw);
+    driving_ = true, chaseYaw_ = yaw, chaseOrbit_ = 0, steer_ = 0;
+}
+
+// W / S: throttle / brake (and reverse, once stopped); A / D: steering
+// (eased, less of it at speed); space: handbrake; R: back on its wheels
+// where it is; mouse: look round the car. The camera follows behind.
+void App::driveInput(double dt) {
+    Physics* ph = v3_.physics();
+    if (!ph || !ph->hasCar()) {
+        driving_ = false;
+        return;
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    Camera3D& c = v3_.cam;
+    if (!io.WantCaptureMouse && (ImGui::IsMouseDown(ImGuiMouseButton_Right) || ImGui::IsMouseDown(ImGuiMouseButton_Left)))
+        chaseOrbit_ -= io.MouseDelta.x * 0.004, c.pitch = std::clamp(c.pitch - io.MouseDelta.y * 0.004, -1.2, 0.6);
+    else
+        chaseOrbit_ *= std::exp(-dt * 1.5);
+    const bool keys = !io.WantCaptureKeyboard;
+    const double speed = ph->carSpeed();
+    double throttle = 0, brake = 0, hand = 0, want = 0;
+    if (keys) {
+        const bool w = ImGui::IsKeyDown(ImGuiKey_W) || ImGui::IsKeyDown(ImGuiKey_UpArrow), s = ImGui::IsKeyDown(ImGuiKey_S) || ImGui::IsKeyDown(ImGuiKey_DownArrow);
+        if (w) speed < -1.0 ? brake = 1 : throttle = 1;
+        if (s) speed > 1.0 ? brake = 1 : throttle = -1;
+        if (ImGui::IsKeyDown(ImGuiKey_A) || ImGui::IsKeyDown(ImGuiKey_LeftArrow)) want -= 1;
+        if (ImGui::IsKeyDown(ImGuiKey_D) || ImGui::IsKeyDown(ImGuiKey_RightArrow)) want += 1;
+        if (ImGui::IsKeyDown(ImGuiKey_Space)) hand = 1, throttle = 0;
+        if (ImGui::IsKeyPressed(ImGuiKey_R)) {
+            const PhysVec p = ph->carPosition();
+            PhysVec hit, n;
+            const bool ground = ph->raycast({p.x, p.y, p.z + 3.0}, {0, 0, -30}, hit, n);
+            ph->placeCar(ground ? hit : p, ph->carYaw());
+        }
+    }
+    want /= 1.0 + std::abs(speed) / 25.0;  // (less lock at speed)
+    const double rate = (std::abs(want) > std::abs(steer_) ? 2.5 : 4.0) * dt;
+    steer_ += std::clamp(want - steer_, -rate, rate);
+    ph->driveCar(throttle, steer_, brake, hand);
+    ph->step(dt);
+    driveChase(dt);
+}
+
+// The chase camera: behind and over the car, swinging round after it.
+void App::driveChase(double dt) {
+    Physics* ph = v3_.physics();
+    Camera3D& c = v3_.cam;
+    const PhysVec p = ph->carPosition();
+    const double yaw = ph->carYaw();
+    double d = std::remainder(yaw - chaseYaw_, 2 * M_PI);
+    chaseYaw_ += d * (1.0 - std::exp(-dt * 3.0));
+    const double cy = chaseYaw_ + chaseOrbit_, back = 7.5, up = 3.5;
+    const PhysVec eye{p.x - std::cos(cy) * back, p.y - std::sin(cy) * back, p.z + up};
+    const PhysVec pivot{p.x, p.y, p.z + 2.1};  // (p: the ground under the car's middle)
+    const PhysVec q = ph->slideSphere(pivot, {eye.x - pivot.x, eye.y - pivot.y, eye.z - pivot.z}, 0.3);
+    c.xy = {q.x, q.y}, c.z = q.z, c.yaw = cy;
 }
 
 void App::handleInput() {
     ImGuiIO& io = ImGui::GetIO();
     if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_V)) toggle3D();
     if (view3d_) {
-        input3D();
+        if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_C)) {
+            if (driving_) {
+                driving_ = false;
+                if (Physics* ph = v3_.physics()) ph->removeCar();
+            } else {
+                enterCar();
+            }
+        }
+        if (driving_) driveInput(std::min(0.1, (double)io.DeltaTime));
+        else input3D();
         if (!io.WantCaptureKeyboard) {
             if (ImGui::IsKeyPressed(ImGuiKey_H)) showUi_ = !showUi_;
             if (ImGui::IsKeyPressed(ImGuiKey_F)) v3_.wireframe = !v3_.wireframe;
@@ -3407,6 +3531,9 @@ void App::render() {
         v3_.viewPixelsH = viewH_;
         taa_.jitter(renderW_, renderH_, v3_.jitter);
         v3_.temporal = taa_.p.on;
+        v3_.simDt = opt_.shot.empty() ? std::min(0.1, (double)ImGui::GetIO().DeltaTime) : 1.0 / 60.0;
+        v3_.carBoxes.clear();
+        if (Physics* ph = v3_.physics(); ph && driving_) v3_.carBoxes = ph->carBoxes();
         v3_.update(T_, *workers_, frame_, viewW_ / viewH_, refs, intersections_);
         return;
     }
@@ -3844,7 +3971,10 @@ void App::drawUi() {
     ImGui::Begin("roadgen");
     if (view3d_) {
         const Camera3D& c = v3_.cam;
-        ImGui::Text("%.0f fps   3D   speed %.0f m/s", io.Framerate, flySpeed_);
+        ImGui::Text("%.0f fps   3D   speed %.0f m/s   (C: drive)", io.Framerate, flySpeed_);
+        if (Physics* ph = v3_.physics(); ph && driving_)
+            ImGui::Text("driving: %.0f km/h   gear %d   %.0f rpm   (W/S, A/D, space: handbrake, R: right it, C: out)", ph->carSpeed() * 3.6,
+                        ph->carGear(), ph->carRpm());
         ImGui::Text("camera %.2f, %.2f km   %.0f m (%.0f above ground)", c.xy.x / 1000, c.xy.y / 1000, c.z,
                     c.z - std::max(T_.height(c.xy.x, c.xy.y), T_.water(c.xy.x, c.xy.y)));
         ImGui::Text("frame %.2f ms (60-frame mean)", io.Framerate > 0 ? 1000.0f / io.Framerate : 0.0f);
@@ -4198,7 +4328,9 @@ void App::run() {
                 if (prof_.active) profMark(cmd, "light shafts");
                 {
                     Taa::Frame tf{v3_.camF(), v3_.camR(), v3_.camU(), v3_.viewProjFlat(), v3_.cam.xy.x, v3_.cam.xy.y, v3_.cam.z, {v3_.jitter[0], v3_.jitter[1]}};
-                    scene3d = taa_.resolve(cmd, hdr_, sceneDist_, renderW_, renderH_, tw, th, tf);
+                    if (taa_.p.on) v3_.renderMotion(cmd);
+                    static const bool noMotion = std::getenv("RG_NOMOTION") != nullptr;  // (testing: the camera's motion only)
+                    scene3d = taa_.resolve(cmd, hdr_, sceneDist_, renderW_, renderH_, tw, th, tf, noMotion ? nullptr : v3_.motion());
                 }
                 if (prof_.active && taa_.p.on) profMark(cmd, "taa");
                 post_.expose(cmd, hdr_, !opt_.shot.empty());  // (the exposure, bloom and flare from the render-size scene: soft anyway)
@@ -4239,6 +4371,37 @@ void App::run() {
                 for (const Curve& c : al.curves) if (!tight || c.radius < tight->radius) tight = &c;
                 if (tight) center_ = al.at(0.5 * (tight->sStart + tight->sEnd)).p;
             }
+            SDL_SubmitGPUCommandBuffer(cmd);
+            continue;
+        }
+        // RG_DRIVE=seconds[,steer]: (shots) into the car where the camera is,
+        // full throttle (and that steering) for so long in 1/60 s steps, the
+        // camera following; then the shot.
+        if (static const char* drv = std::getenv("RG_DRIVE"); drv && !opt_.shot.empty() && view3d_ && (idle || driving_) && driveT_ >= 0) {
+            const double T = std::atof(drv), st = std::strchr(drv, ',') ? std::atof(std::strchr(drv, ',') + 1) : 0.0;
+            if (!driving_) enterCar(), driveT_ = 0;
+            if (Physics* ph = v3_.physics(); ph && ph->hasCar() && driveT_ < T) {
+                // (waits while the cells under the car aren't in)
+                const PhysVec p = ph->carPosition();
+                if (ph->hasCell(physCellKey(p.x, p.y))) {
+                    ph->driveCar(1.0, st, 0, 0);
+                    ph->step(1.0 / 60.0);
+                    driveT_ += 1.0 / 60.0;
+                    driveChase(1.0 / 60.0);
+                    if (std::fmod(driveT_ + 1e-6, 1.0) < 1.0 / 60.0)
+                        std::printf("drive %.0f s: (%.1f, %.1f, %.2f) %.1f km/h gear %d tilt %.1f deg\n", driveT_, p.x, p.y, p.z, ph->carSpeed() * 3.6, ph->carGear(), ph->carTilt());
+                }
+                SDL_SubmitGPUCommandBuffer(cmd);
+                continue;
+            }
+            if (driveT_ >= T) driveT_ = -1;  // (done: the shot, once all's built round it)
+            SDL_SubmitGPUCommandBuffer(cmd);
+            continue;
+        }
+        if (std::getenv("RG_DRIVE") && driveT_ < 0 && driving_)  // (and it keeps going while the shot waits: the frames in it moving)
+            if (Physics* ph = v3_.physics(); ph && ph->hasCar()) ph->driveCar(1.0, 0, 0, 0), ph->step(1.0 / 60.0), driveChase(1.0 / 60.0);
+        if (static const char* tw = std::getenv("RG_TRAFFIC"); tw && !opt_.shot.empty() && view3d_ && idle && !v3_.trafficWarmed()) {
+            v3_.warmTraffic(std::atof(tw));
             SDL_SubmitGPUCommandBuffer(cmd);
             continue;
         }

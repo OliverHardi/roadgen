@@ -38,6 +38,7 @@
 #include "trees.hpp"
 #include "intersections.hpp"
 #include "physics.hpp"
+#include "traffic.hpp"
 #include "noise.hpp"
 #include "poles.hpp"
 #include "signs.hpp"
@@ -100,10 +101,20 @@ public:
     // paths yellow, roundabouts orange, splits and merges magenta, loose ends
     // red posts (--lanes, RG_LANES; RG_LANES also prints its checks).
     bool showLanes = std::getenv("RG_LANES") != nullptr;
-    // The collision world (static: the ground and paved surfaces) in cells
-    // round the camera, made on the workers. RG_PHYS: on, and checked once
-    // it's in (raycasts and dropped spheres against the roads' surfaces).
-    bool physOn = std::getenv("RG_PHYS") != nullptr;
+    // The collision world (static: the ground and paved surfaces, things by
+    // the roads) in cells round the camera, made on the workers. RG_PHYS:
+    // checked once it's in (raycasts and dropped boxes against the roads'
+    // surfaces). RG_NOPHYS: off.
+    bool physOn = std::getenv("RG_NOPHYS") == nullptr;
+    // Traffic on the lane graph round the camera (traffic.hpp; RG_NOTRAFFIC:
+    // off), stepped by simDt each frame (set before update).
+    Traffic traffic;
+    double simDt = 1.0 / 60.0;
+    void warmTraffic(double seconds);
+    double simClock_ = 0;  // s: traffic's and the signals' clock (advanced by simDt)
+    bool trafficWarmed() const { return trafficWarmed_; }
+    // The car's boxes (Physics::carBoxes), drawn this frame.
+    std::vector<std::array<PhysVec, 8>> carBoxes;
     int physRadius = 2;  // cells either side of the focus
     Physics* physics() { return phys_.get(); }
     const LaneGraph& laneGraph() const { return lanes_; }
@@ -336,7 +347,30 @@ private:
     std::unordered_map<uint64_t, std::pair<uint64_t, std::shared_ptr<const Road>>> laneRoads_;  // road key -> (its sig, a copy)
     uint64_t lanesSig_ = 0, lanesBuilt_ = 0;
     V2 lanesAt_{1e30, 1e30};
-    Mesh lanesMesh_, solidsMesh_;  // (solidsMesh_: RG_SOLIDS, the collision boxes, red)
+    Mesh lanesMesh_, solidsMesh_, carMesh_;
+    // Motion vectors of what moves on its own (the car), for TAA: each
+    // vertex now (from the camera now) and last frame (from the camera
+    // then), drawn into motion_ (renderMotion).
+    SDL_GPUGraphicsPipeline* motionPipe_ = nullptr;
+    // Traffic: one car mesh, an instance a car (TrafficInst), drawn by traffic.vert.
+    struct TrafficInst { float cur[4], prev[4], paint[4]; };
+    SDL_GPUGraphicsPipeline *trafficPipe_ = nullptr, *trafficShadowPipe_ = nullptr, *trafficMotionPipe_ = nullptr;
+    SDL_GPUBuffer *trafficMeshVb_ = nullptr, *trafficInstVb_ = nullptr;
+    uint32_t trafficMeshVerts_ = 0, trafficInstCap_ = 0, trafficCount_ = 0;
+    uint32_t trafficKindFirst_[kCarKindCount] = {}, trafficKindVerts_[kCarKindCount] = {};  // (each kind's vertices in the mesh)
+    uint32_t trafficKindStart_[kCarKindCount] = {}, trafficKindCount_[kCarKindCount] = {};  // (its instances)
+    void buildTrafficMesh();
+    bool trafficWarmed_ = false;
+    uint64_t lanesWant_ = 0;  // (the roads' signature now: lanesSig_ is the built graph's)
+    void updateTraffic();
+    void drawTraffic(SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* pipe);
+    SDL_GPUTexture* motion_ = nullptr;
+    SDL_GPUBuffer* motionVb_ = nullptr;
+    uint32_t motionCount_ = 0;
+    std::vector<std::array<PhysVec, 8>> lastCarBoxes_;
+    double lastCam_[3] = {0, 0, 0};
+    float lastFlat_[16] = {};
+    bool haveLast_ = false;  // (solidsMesh_: RG_SOLIDS, the collision boxes, red)
     void buildLanesMesh();
     // The junction legs by road (for its signs); rebuilt when the junctions change.
     std::unordered_map<EdgeKey, std::vector<SignLeg>, EdgeKeyHash> signLegs_;
@@ -371,6 +405,9 @@ private:
 public:
     const float* viewProj() const { return viewProj_; }  // (camera-relative; with the jitter)
     const float* viewProjFlat() const { return viewProjFlat_; }  // (... without it)
+    // The motion vectors (after the opaque pass, before TAA's resolve); the texture (null: none).
+    void renderMotion(SDL_GPUCommandBuffer* cmd);
+    SDL_GPUTexture* motion() const { return motion_; }
     const double* camF() const { return skyF_; }  // the camera's forward, right / fx, up / fy (the sky's)
     const double* camR() const { return skyR_; }
     const double* camU() const { return skyU_; }

@@ -306,6 +306,12 @@ void junctionPaths(LaneGraph& G, const Intersection& ix, int ixIndex, const std:
         }
         T.ix = ixIndex;
         T.wait = waitOf(l, T.group);
+        T.sigOffset = signalOffset(ix);
+        T.src = a.lane;
+        {
+            const double turn = std::atan2(cross(a.h, b.h), dot(a.h, b.h)) * 180.0 / M_PI;
+            T.turn = turn > 40.0 ? 1 : turn < -40.0 ? -1 : 0;
+        }
         T.speed = std::min(la.speed, lb.speed);
         const int t = add(G, std::move(T));
         link(G, a.lane, G.lanes[a.lane].length(), t, 0, kLinkNext);
@@ -347,7 +353,7 @@ void junctionPaths(LaneGraph& G, const Intersection& ix, int ixIndex, const std:
             if (q.entry) {
                 for (const End& a : arrive[q.leg]) {
                     LanePath E = curve(G.lanes[a.lane].pts.back(), a.h, rp, tan, kLaneEntry);
-                    E.ix = ixIndex, E.wait = kWaitYield, E.speed = 8.0f;
+                    E.ix = ixIndex, E.wait = kWaitYield, E.speed = 8.0f, E.src = a.lane;
                     const int e = add(G, std::move(E));
                     link(G, a.lane, G.lanes[a.lane].length(), e, 0, kLinkNext);
                     link(G, e, G.lanes[e].length(), q.arcOut, 0, kLinkNext);
@@ -355,7 +361,7 @@ void junctionPaths(LaneGraph& G, const Intersection& ix, int ixIndex, const std:
             } else {
                 for (const End& b : leave[q.leg]) {
                     LanePath X = curve(rp, tan, G.lanes[b.lane].pts.front(), b.h, kLaneExit);
-                    X.ix = ixIndex, X.speed = 8.0f;
+                    X.ix = ixIndex, X.speed = 8.0f, X.src = q.arcIn;
                     const int x = add(G, std::move(X));
                     link(G, q.arcIn, G.lanes[q.arcIn].length(), x, 0, kLinkSplit);
                     link(G, x, G.lanes[x].length(), b.lane, 0, kLinkNext);
@@ -385,6 +391,90 @@ void junctionPaths(LaneGraph& G, const Intersection& ix, int ixIndex, const std:
                     connect(thru[std::min(k, thru.size() - 1)], B[std::min(k, B.size() - 1)], l, kLaneTurn);
         }
     }
+}
+
+// Where the junction's paths (from `first` on) meet: each pair's first
+// points within 2.2 m of each other (not a pair parting from the same lane,
+// nor one going on into the other), and who goes first there.
+void junctionConflicts(LaneGraph& G, const Intersection& ix, size_t first) {
+    const size_t end = G.lanes.size();
+    if (end - first < 2) return;
+    std::vector<Box> box(end - first);
+    for (size_t i = first; i < end; ++i)
+        for (const LP3& p : G.lanes[i].pts) box[i - first].add({p.x - 1.1, p.y - 1.1}), box[i - first].add({p.x + 1.1, p.y + 1.1});
+    auto linked = [&](size_t a, size_t b) {
+        for (const LaneLink& k : G.lanes[a].out)
+            if (k.to == (int)b) return true;
+        return false;
+    };
+    // Each path's lanes before it (paths parting from the same lane don't
+    // meet: they follow one another until they part).
+    std::vector<std::vector<int>> pred(end - first);
+    for (size_t i = first; i < end; ++i) {
+        if (G.lanes[i].src >= 0) pred[i - first].push_back(G.lanes[i].src);
+        for (const LaneLink& k : G.lanes[i].out)
+            if (k.to >= (int)first && k.to < (int)end) pred[k.to - first].push_back((int)i);
+    }
+    auto parts = [&](size_t a, size_t b) {
+        for (int p : pred[a - first])
+            for (int q : pred[b - first])
+                if (p == q) return true;
+        return false;
+    };
+    const bool allWay = [&] {
+        for (const IxLegGeom& g : ix.legs)
+            if (!g.stop) return false;
+        return ix.control == kCtlStop;
+    }();
+    // How much way a path has: the ring over its entries; a leg with no
+    // line over one that stops or gives way; then straight on over a right
+    // turn over a left turn.
+    auto rank = [&](const LanePath& L) {
+        if (L.type == kLaneRing || L.type == kLaneExit) return 3;
+        if (L.type == kLaneEntry) return 1;
+        return L.wait == kWaitStop || L.wait == kWaitYield ? 1 : 2;
+    };
+    constexpr double kNear = 2.2;
+    for (size_t a = first; a < end; ++a)
+        for (size_t b = a + 1; b < end; ++b) {
+            LanePath &A = G.lanes[a], &B = G.lanes[b];
+            if (!box[a - first].overlaps(box[b - first])) continue;
+            if (parts(a, b) || linked(a, b) || linked(b, a)) continue;
+            ++G.conflictPairs;
+            double best = 1e30;
+            float atA = 0, atB = 0;
+            for (size_t i = 0; i < A.pts.size(); ++i) {
+                if (A.s[i] > best) break;
+                for (size_t j = 0; j < B.pts.size(); ++j) {
+                    const double dx = A.pts[i].x - B.pts[j].x, dy = A.pts[i].y - B.pts[j].y;
+                    if (dx * dx + dy * dy < kNear * kNear && A.s[i] + B.s[j] < best) best = A.s[i] + B.s[j], atA = A.s[i], atB = B.s[j];
+                }
+            }
+            if (best >= 1e30) continue;
+            uint8_t ra = kGo;  // A's rule (B's is the other way round)
+            const int ka = rank(A), kb = rank(B);
+            // (Signalled paths in different groups aren't let go at once:
+            // neither gives way, they only keep out of each other's way.)
+            const bool apart = A.wait == kWaitSignal && B.wait == kWaitSignal && A.group != B.group;
+            if (apart) ra = kGo;
+            else if (ka != kb) ra = ka < kb ? kYield : kGo;
+            else if (allWay && A.wait == kWaitStop && B.wait == kWaitStop) ra = kFirstCome;
+            else if (A.turn != B.turn) {
+                auto order = [](int t) { return t == 0 ? 2 : t == -1 ? 1 : 0; };  // straight on > right > left
+                ra = order(A.turn) < order(B.turn) ? kYield : kGo;
+            } else {
+                // Alike: give way to the one from the right (its heading
+                // turned left from ours), else (head on) by lane.
+                const V2 ha = normalize(xy(A.pts[std::min<size_t>(1, A.pts.size() - 1)]) - xy(A.pts[0]));
+                const V2 hb = normalize(xy(B.pts[std::min<size_t>(1, B.pts.size() - 1)]) - xy(B.pts[0]));
+                const double c = cross(ha, hb);
+                ra = std::abs(c) > 0.3 ? (c > 0 ? kYield : kGo) : (a < b ? kGo : kYield);
+            }
+            const uint8_t rb = apart ? kGo : ra == kFirstCome ? kFirstCome : ra == kGo ? kYield : kGo;
+            A.conflicts.push_back({(int)b, atA, atB, ra});
+            B.conflicts.push_back({(int)a, atB, atA, rb});
+            ++G.conflicts;
+        }
 }
 
 }  // namespace
@@ -452,7 +542,9 @@ LaneGraph buildLaneGraph(const std::vector<const Road*>& roads, const std::vecto
             std::sort(arrive[l].begin(), arrive[l].end(), [&](const End& a, const End& b) { return dot(a.p - g.mouth, left) < dot(b.p - g.mouth, left); });
             std::sort(leave[l].begin(), leave[l].end(), [&](const End& a, const End& b) { return dot(a.p - g.mouth, left) > dot(b.p - g.mouth, left); });
         }
+        const size_t first = G.lanes.size();
         junctionPaths(G, ix, (int)x, arrive, leave);
+        junctionConflicts(G, ix, first);
     }
     // Loose ends along the roads: merge into / split off the nearest lane
     // heading the same way (a grid of lane points, 32 m cells).
@@ -495,8 +587,8 @@ LaneGraph buildLaneGraph(const std::vector<const Road*>& roads, const std::vecto
         int to;
         double d;
         if (nearest((int)id, xy(L.pts.back()), headAt(L, true), to, d)) {
-            const double ahead = std::min(d + 8.0, G.lanes[to].length());
-            link(G, (int)id, L.length(), to, ahead, d < 1.0 ? kLinkNext : kLinkMerge);
+            const bool next = d < 1.0;  // (straight on into its start; else merging, 8 m on)
+            link(G, (int)id, L.length(), to, next ? d : std::min(d + 8.0, G.lanes[to].length()), next ? kLinkNext : kLinkMerge);
         }
     }
     for (size_t id = 0; id < nRoad; ++id) {
@@ -505,16 +597,59 @@ LaneGraph buildLaneGraph(const std::vector<const Road*>& roads, const std::vecto
         int from;
         double d;
         if (nearest((int)id, xy(L.pts.front()), headAt(L, false), from, d)) {
-            const double back = std::max(0.0, d - 8.0);
-            link(G, from, back, (int)id, 0, d > G.lanes[from].length() - 1.0 ? kLinkNext : kLinkSplit);
+            const bool next = d > G.lanes[from].length() - 1.0;  // (on from its end; else parting, 8 m back)
+            link(G, from, next ? d : std::max(0.0, d - 8.0), (int)id, 0, next ? kLinkNext : kLinkSplit);
+        }
+    }
+    std::unordered_map<EdgeKey, std::vector<V2>, EdgeKeyHash> mouths;
+    for (const Intersection& ix : ixs)
+        for (const IxLegGeom& g : ix.legs) mouths[g.key].push_back(g.mouth);
+    // Dead ends (a road ending at no junction): from each lane ending there
+    // a U-turn into the nearest lane of the road starting there the other
+    // way (within 12 m): on past the end and round to the left, 4 m at the
+    // least across.
+    {
+        auto atRoadEnd = [&](const LanePath& L, const LP3& p) {
+            auto it = roadOf.find(L.road);
+            if (it == roadOf.end()) return false;
+            if (auto m = mouths.find(L.road); m != mouths.end())
+                for (V2 q : m->second)
+                    if (dist(q, xy(p)) < 40.0) return false;
+            return dist(xy(p), it->second->pts.front()) < 25.0 || dist(xy(p), it->second->pts.back()) < 25.0;
+        };
+        const size_t n = G.lanes.size();
+        for (size_t id = 0; id < n; ++id) {
+            if (G.lanes[id].type != kLaneRoad || !G.lanes[id].out.empty() || G.lanes[id].pts.size() < 2 || !atRoadEnd(G.lanes[id], G.lanes[id].pts.back()))
+                continue;
+            const LanePath& L = G.lanes[id];
+            const V2 p0 = xy(L.pts.back()), h0 = headAt(L, true);
+            int best = -1;
+            double bd = 12.0;
+            for (int m : byRoad[L.road]) {
+                const LanePath& M = G.lanes[m];
+                if (M.side == L.side || M.pts.size() < 2 || dot(headAt(M, false), h0) > -0.7) continue;
+                const double d = dist(xy(M.pts.front()), p0);
+                if (d < bd) bd = d, best = m;
+            }
+            if (best < 0) continue;
+            const LanePath& M = G.lanes[best];
+            const V2 p3 = xy(M.pts.front()), h3 = headAt(M, false);
+            const V2 lat = normalize((p3 - p0) - h0 * dot(p3 - p0, h0));
+            const double R = std::max(4.0, 0.5 * dist(p0, p3) + 1.0);
+            const LP3 A{0.5 * (p0.x + p3.x) + h0.x * R, 0.5 * (p0.y + p3.y) + h0.y * R, L.pts.back().z};
+            LanePath U = curve(L.pts.back(), h0, A, lat, kLaneTurn), V = curve(A, lat, M.pts.front(), h3, kLaneTurn);
+            U.pts.insert(U.pts.end(), V.pts.begin() + 1, V.pts.end());
+            finish(U);
+            U.speed = 4.0f, U.turn = 1, U.src = (int)id;
+            const int u = add(G, std::move(U));
+            link(G, (int)id, G.lanes[id].length(), u, 0, kLinkNext);
+            link(G, u, G.lanes[u].length(), best, 0, kLinkNext);
+            ++G.uturns;
         }
     }
     // Checks: loose ends (and whether their road ends there, at no
     // junction), junction paths off the pavement or tight.
     std::vector<std::vector<V2>> pavOf(ixs.size());
-    std::unordered_map<EdgeKey, std::vector<V2>, EdgeKeyHash> mouths;
-    for (const Intersection& ix : ixs)
-        for (const IxLegGeom& g : ix.legs) mouths[g.key].push_back(g.mouth);
     for (size_t id = 0; id < G.lanes.size(); ++id) {
         const LanePath& L = G.lanes[id];
         auto roadEnd = [&](const LP3& p) {
@@ -545,6 +680,24 @@ LaneGraph buildLaneGraph(const std::vector<const Road*>& roads, const std::vecto
         }
         G.sharp += rmin < 4.0;
     }
+    // How fast each lane can be driven: its speed, or slower round its
+    // tightest bend (the heading's turn between points 3 m either side).
+    for (LanePath& L : G.lanes) {
+        double kmax = 0;
+        const size_t n = L.pts.size();
+        if (n >= 3 && L.length() > 6.0) {
+            auto head = [&](size_t a, size_t b) { return std::atan2(L.pts[b].y - L.pts[a].y, L.pts[b].x - L.pts[a].x); };
+            size_t lo = 0, hi = 0;  // (the points 3 m behind and ahead of point k)
+            for (size_t k = 1; k + 1 < n; ++k) {
+                while (lo + 1 < k && L.s[k] - L.s[lo + 1] >= 3.0) ++lo;
+                while (hi + 1 < n && L.s[hi] - L.s[k] < 3.0) ++hi;
+                if (hi <= k || lo >= k || L.s[hi] - L.s[lo] < 4.0) continue;
+                const double turn = std::abs(std::remainder(head(k, hi) - head(lo, k), 2 * M_PI));
+                kmax = std::max(kmax, turn / (0.5 * (L.s[hi] - L.s[lo])));
+            }
+        }
+        L.drive = (float)std::max(4.0, kmax > 1e-4 ? std::min((double)L.speed, std::sqrt(3.0 / kmax)) : (double)L.speed);
+    }
     return G;
 }
 
@@ -561,9 +714,27 @@ void reportLaneGraph(const LaneGraph& g) {
     for (const auto& l : g.loose) (l.roadEnd ? looseRoad : looseEnd)++;
     std::printf("lanes: road %d (%.1f km), turns %d, ring %d, entries %d, exits %d; links next %d split %d merge %d\n", n[0], km[0], n[1], n[2],
                 n[3], n[4], links[0], links[1], links[2]);
-    std::printf("lanes: lane-change neighbours %d\n", besides);
+    std::printf("lanes: lane-change neighbours %d; junction conflict points %d (of %d pairs of paths)\n", besides, g.conflicts, g.conflictPairs);
+    std::printf("lanes: U-turns at dead ends %d", g.uturns);
+    int shownU = 0;
+    for (const LanePath& L : g.lanes)
+        if (L.type == kLaneTurn && L.ix < 0 && shownU++ < 4) std::printf("%s (%.0f %.0f)", shownU == 1 ? ": at" : ",", L.pts[0].x, L.pts[0].y);
+    std::printf("\n");
     std::printf("lanes: loose ends %d unexpected, %d where a road ends; junction paths off the pavement %d, tighter than 4 m %d\n", looseEnd,
                 looseRoad, g.offPavement, g.sharp);
+    {  // Where each kind of junction control is (the first few): for checking traffic there.
+        const char* names[] = {"signals", "all-way stop", "two-way stop", "give way", "roundabout"};
+        std::vector<int> seen[5];
+        for (const LanePath& L : g.lanes) {
+            if (L.ix < 0 || L.pts.empty()) continue;
+            bool allStop = L.wait == kWaitStop;
+            for (const LanePath::Conflict& q : L.conflicts) allStop &= q.rule == kFirstCome || g.lanes[q.other].wait == kWaitStop;
+            const int kind = L.type == kLaneEntry ? 4 : L.wait == kWaitSignal ? 0 : L.wait == kWaitStop ? (allStop ? 1 : 2) : L.wait == kWaitYield ? 3 : -1;
+            if (kind < 0 || std::find(seen[kind].begin(), seen[kind].end(), L.ix) != seen[kind].end()) continue;
+            seen[kind].push_back(L.ix);
+            if (seen[kind].size() <= 4) std::printf("lanes: %s at junction %d (%.0f %.0f)\n", names[kind], L.ix, L.pts[0].x, L.pts[0].y);
+        }
+    }
     std::vector<int> ixs;
     for (int id : g.offAt) ixs.push_back(g.lanes[id].ix);
     std::sort(ixs.begin(), ixs.end());

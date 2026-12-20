@@ -354,6 +354,25 @@ std::shared_ptr<Stamp> makeStamp(const Intersection& ix, const Terrain& T, const
     return st;
 }
 
+// The ground samples over a stamp's tunnel tubes (within its walls, the
+// portal's mouth in front of the face too) that stand over the road but
+// within the tube's height of it (plus 3 m): what a car going in would hit.
+void tunnelHoles(const Stamp& st, const std::vector<float>& h, int nx, int ny, double x0, double y0, double spc, std::vector<uint8_t>& hole) {
+    const std::vector<StampPt>& P = st.pts;
+    const TunnelShape tsh = tunnelShape(st.tubeClass);
+    for (size_t k = 0; k + 1 < P.size(); ++k) {
+        const StampPt &a = P[k], &b = P[k + 1];
+        if (a.kind != kTunnel && b.kind != kTunnel) continue;
+        const double R = std::max(a.hw, b.hw) + tsh.side + 1.0;
+        forNear(nx, ny, x0, y0, spc, {a.x, a.y}, {b.x, b.y}, R + spc, [&](int i, int j, double px, double py) {
+            const Across c = across(a, b, px, py);
+            if (c.d > c.hw + tsh.side + 1.0 + spc) return;  // (a sample's triangles reach a grid step: those over the walls too)
+            const size_t q = (size_t)j * nx + i;
+            if (h[q] > c.zc + 0.2 && h[q] < c.zc + tsh.roof(c.hw + tsh.side) + 3.0) hole[q] = 1;
+        });
+    }
+}
+
 // Over a tunnel (where it may stand out of the slope): the ground raised
 // to bury the tube and its shell, under cover that grows from 1 m at the
 // portal to 4 m 60 m in, easing back into the terrain beside it (a

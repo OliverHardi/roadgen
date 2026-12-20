@@ -106,6 +106,7 @@ add_executable(roadgen
   src/lanegraph.cpp
   src/ground.cpp
   src/physics.cpp
+  src/traffic.cpp
   src/windlines.cpp
   src/taa.cpp
   src/bridges.cpp

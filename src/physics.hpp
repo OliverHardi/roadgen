@@ -12,6 +12,8 @@
 // are made on the workers (makeCell) and added on the main thread.
 //
 // Jolt is y-up; the world here is z-up: (x, y, z) here is (x, z, -y) there.
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -27,6 +29,12 @@ struct PhysVec { double x = 0, y = 0, z = 0; };
 // A solid box standing on the line a..b (its bottom's centre line), w
 // across and h up (a == b: w x w).
 struct PhysBox { PhysVec a, b; float w, h; };
+
+// The cell a point is in (its key: Physics' cells are keyed so).
+inline uint64_t physCellKey(double x, double y) {
+    const int64_t cx = (int64_t)std::floor(x / kPhysCell), cy = (int64_t)std::floor(y / kPhysCell);
+    return ((uint64_t)(uint32_t)(int32_t)cx << 32) | (uint32_t)(int32_t)cy;
+}
 
 // A cell's shapes, ready to add (opaque: Jolt's shapes).
 struct PhysCell;
@@ -56,6 +64,30 @@ public:
 
     // Nearest hit along a ray (dir's length: how far), its normal.
     bool raycast(PhysVec from, PhysVec dir, PhysVec& hit, PhysVec& normal) const;
+
+    // A sphere moved from `from` by `delta` against the static world,
+    // sliding along what it meets (a few times); pushed out where it starts
+    // inside something. Where it ends.
+    PhysVec slideSphere(PhysVec from, PhysVec delta, double radius, bool ignoreCar = true) const;
+
+    // The car (one): a mid-size sedan's body on four wheels (Jolt's wheeled vehicle),
+    // placed at `at` (its wheels' contact level) heading `yaw` (0 east,
+    // counter-clockwise), standing still.
+    void placeCar(PhysVec at, double yaw);
+    bool hasCar() const;
+    void removeCar();
+    // Driver input: throttle (-1..1, negative: reverse), steering (-1 left
+    // .. 1 right), brake and handbrake (0..1).
+    void driveCar(double throttle, double steer, double brake, double handbrake);
+    PhysVec carPosition() const;
+    double carYaw() const;     // heading of its nose
+    double carSpeed() const;   // m/s along its nose (negative: backing)
+    double carRpm() const;
+    int carGear() const;
+    double carTilt() const;
+    // The parts to draw: the body's underside and sides, the cabin, the four wheels, as boxes' corners
+    // (bit 0: +right, 1: +forward, 2: +up).
+    std::vector<std::array<PhysVec, 8>> carBoxes() const;
 
     // Moving bodies: handles (indices), their positions.
     int addSphere(PhysVec at, double radius, double mass = 1.0);

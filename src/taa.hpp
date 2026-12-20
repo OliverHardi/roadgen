@@ -56,8 +56,9 @@ public:
     };
     // scene and dist are w x h (the render size); the result ow x oh.
     // Returns the texture to read from now on (scene itself when off).
+    // motion: things that moved on their own (motion.frag; null: none).
     SDL_GPUTexture* resolve(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* scene, SDL_GPUTexture* dist, uint32_t w, uint32_t h, uint32_t ow,
-                            uint32_t oh, const Frame& f);
+                            uint32_t oh, const Frame& f, SDL_GPUTexture* motion = nullptr);
 
     void ui();
     bool set(const std::string& spec);

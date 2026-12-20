@@ -169,6 +169,8 @@ std::shared_ptr<Stamp> makeStamp(const Intersection& ix, const Terrain& T, const
 // `influence` (if given): each cell's largest stamp weight (0..1) is kept there.
 void coverTunnels(const Stamp& st, std::vector<float>& h, int nx, int ny, double x0, double y0, double spc, const std::vector<uint8_t>* only,
                   std::vector<float>* influence = nullptr);
+// The ground samples a car going into a stamp's tunnels would hit (hole[q] = 1): over the tube, a tube's height or less over the road.
+void tunnelHoles(const Stamp& st, const std::vector<float>& h, int nx, int ny, double x0, double y0, double spc, std::vector<uint8_t>& hole);
 void applyStamp(const Stamp& st, const Earthworks& ew, std::vector<float>& h, std::vector<float>& forest, int nx, int ny, double x0,
                 double y0, double spc, std::vector<float>* prio = nullptr, bool cover = true, std::vector<float>* influence = nullptr);
 

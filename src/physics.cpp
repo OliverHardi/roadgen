@@ -9,12 +9,20 @@
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/Body/BodyFilter.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
+#include <Jolt/Physics/Vehicle/VehicleConstraint.h>
+#include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
+#include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
 #include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
@@ -228,9 +236,17 @@ PhysCellPtr makePhysCell(const Terrain& T, const Earthworks& ew, const std::vect
                 if (!island) g.h[(size_t)j * n + i] = std::min(g.h[(size_t)j * n + i], (float)padHeight(*sp, q) - 0.1f);
             }
     }
+    // Over a tunnel, where the ground's low enough to meet a car going in
+    // (the hill at the portal's mouth, shallow cover): none (holes).
+    std::vector<uint8_t> hole((size_t)n * n, 0);
+    for (const auto& sp : stamps)
+        if (sp->box.expanded(10).overlaps(Box{{x0, y0}, {x0 + kPhysCell, y0 + kPhysCell}})) tunnelHoles(*sp, g.h, n, n, x0, y0, spc, hole);
     std::vector<float> s((size_t)n * n);
     for (int j = 0; j < n; ++j)
-        for (int i = 0; i < n; ++i) s[(size_t)j * n + i] = g.h[(size_t)(n - 1 - j) * n + i];
+        for (int i = 0; i < n; ++i) {
+            const size_t q = (size_t)(n - 1 - j) * n + i;
+            s[(size_t)j * n + i] = hole[q] ? HeightFieldShapeConstants::cNoCollisionValue : g.h[q];
+        }
     PhysCellPtr c(new PhysCell);
     c->origin = RVec3(x0, 0.0, -(y0 + kPhysCell));
     HeightFieldShapeSettings hs(s.data(), Vec3::sZero(), Vec3((float)spc, 1.0f, (float)spc), n);
@@ -278,7 +294,52 @@ struct Physics::Impl {
     std::unordered_map<uint64_t, Cell> cells;
     std::unordered_map<uint64_t, BodyID> solids;
     std::vector<BodyID> bodies;  // by handle (invalid: free)
+    // The car.
+    Body* car = nullptr;
+    Ref<VehicleConstraint> vehicle;
+    Ref<VehicleCollisionTester> tester;
+    double acc = 0;  // time not yet stepped
+    // Where the car was before the last step (what's drawn is between that and now: the frames needn't fall on the steps).
+    std::vector<std::array<PhysVec, 8>> prevBoxes;
+    PhysVec prevPos;
+    double prevYaw = 0;
+    bool havePrev = false;
+    std::vector<std::array<PhysVec, 8>> boxesNow() const;
+    PhysVec posNow() const;
+    double yawNow() const;
+    double alpha() const { return havePrev ? acc * 60.0 : 1.0; }
 };
+
+// The car: a mid-size sedan (m). Its body's frame: Jolt's (x left, y up,
+// z forward), from the ground under its middle at rest.
+namespace {
+constexpr float kCarHalfW = 0.91f, kCarHalfL = 2.325f;   // 1.82 wide, 4.65 long
+constexpr float kSill = 0.18f, kBelt = 0.92f, kRoof = 1.45f;  // the body's bottom, the cabin's sill, the roof
+constexpr float kCabinFront = 0.75f, kCabinRear = -1.35f, kCabinHalfW = 0.78f;  // (z of the windscreen's foot, the rear window's)
+constexpr float kFrontAxle = 1.375f, kRearAxle = -1.325f;  // 2.70 wheelbase; overhangs 0.95 front, 1.00 back
+constexpr float kTrackHalf = 0.78f, kWheelR = 0.32f, kWheelW = 0.215f;  // 1.56 track; 215/55 R17-ish
+constexpr float kComY = 0.52f, kComZ = 0.25f;  // centre of mass: 0.52 up, 58% of the weight on the front wheels
+constexpr float kSuspMin = 0.07f, kSuspMax = 0.36f, kSuspRest = 0.24f;  // (from the mount to the wheel's centre)
+constexpr float kBumper = 0.36f;  // the underside's chamfers' top: in from the sill's edges up to here (it slides over a bump, not trips)
+
+// The body's parts (Jolt's frame), each 8 corners (bit 0: +right, i.e. -x;
+// 1: +forward; 2: +up): its underside chamfered in at the sill, its sides
+// up to the belt, and the cabin, narrower at the roof and its glass raked.
+struct CarPart { Vec3 c[8]; };
+CarPart carPart(float y0, float hw0, float zb0, float zf0, float y1, float hw1, float zb1, float zf1) {
+    CarPart p;
+    for (int i = 0; i < 8; ++i) {
+        const bool up = i & 4;
+        p.c[i] = Vec3(((i & 1) ? -1.0f : 1.0f) * (up ? hw1 : hw0), up ? y1 : y0, (i & 2) ? (up ? zf1 : zf0) : (up ? zb1 : zb0));
+    }
+    return p;
+}
+std::array<CarPart, 3> carParts() {
+    return {carPart(kSill, kCarHalfW - 0.14f, -kCarHalfL + 0.40f, kCarHalfL - 0.45f, kBumper, kCarHalfW, -kCarHalfL, kCarHalfL),    // underside
+            carPart(kBumper, kCarHalfW, -kCarHalfL, kCarHalfL, kBelt, kCarHalfW - 0.02f, -kCarHalfL + 0.08f, kCarHalfL - 0.12f),   // sides
+            carPart(kBelt, kCabinHalfW, kCabinRear, kCabinFront, kRoof, kCabinHalfW - 0.12f, kCabinRear + 0.38f, kCabinFront - 0.62f)};  // cabin
+}
+}  // namespace
 
 Physics::Physics() : m_(std::make_unique<Impl>()) {
     initJolt();
@@ -296,6 +357,192 @@ Physics::~Physics() {
     for (BodyID id : m_->bodies)
         if (!id.IsInvalid()) bi.RemoveBody(id), bi.DestroyBody(id);
     for (auto& [k, id] : m_->solids) bi.RemoveBody(id), bi.DestroyBody(id);
+    removeCar();
+}
+
+PhysVec Physics::slideSphere(PhysVec from, PhysVec delta, double radius, bool ignoreCar) const {
+    RefConst<Shape> ball = new SphereShape((float)radius);
+    ShapeCastSettings ss;
+    ss.mBackFaceModeTriangles = EBackFaceMode::IgnoreBackFaces;
+    ss.mBackFaceModeConvex = EBackFaceMode::IgnoreBackFaces;
+    ss.mReturnDeepestPoint = true;
+    IgnoreSingleBodyFilter carFilter(m_->car && ignoreCar ? m_->car->GetID() : BodyID());
+    BodyFilter none;
+    const BodyFilter& bf = m_->car && ignoreCar ? (const BodyFilter&)carFilter : none;
+    PhysVec p = from, rem = delta;
+    for (int it = 0; it < 4; ++it) {
+        const double len = std::sqrt(rem.x * rem.x + rem.y * rem.y + rem.z * rem.z);
+        if (len < 1e-6) break;
+        const RShapeCast cast = RShapeCast::sFromWorldTransform(ball, Vec3::sOne(), RMat44::sTranslation(toJ(p)), toJf(rem.x, rem.y, rem.z));
+        ClosestHitCollisionCollector<CastShapeCollector> hit;
+        m_->sys.GetNarrowPhaseQuery().CastShape(cast, ss, RVec3::sZero(), hit, {}, {}, bf);
+        if (!hit.HadHit()) {
+            p = {p.x + rem.x, p.y + rem.y, p.z + rem.z};
+            break;
+        }
+        const Vec3 ax = -hit.mHit.mPenetrationAxis.NormalizedOr(Vec3::sAxisY());
+        const PhysVec n{ax.GetX(), -ax.GetZ(), ax.GetY()};
+        if (hit.mHit.mFraction <= 0.0f && hit.mHit.mPenetrationDepth > 0.0f) {  // (inside: out along the normal)
+            const double d = hit.mHit.mPenetrationDepth + 0.01;
+            p = {p.x + n.x * d, p.y + n.y * d, p.z + n.z * d};
+            continue;
+        }
+        const double f = std::max(0.0, (double)hit.mHit.mFraction - 0.01 / len);
+        p = {p.x + rem.x * f, p.y + rem.y * f, p.z + rem.z * f};
+        rem = {rem.x * (1 - f), rem.y * (1 - f), rem.z * (1 - f)};
+        const double into = rem.x * n.x + rem.y * n.y + rem.z * n.z;
+        if (into < 0) rem = {rem.x - n.x * into, rem.y - n.y * into, rem.z - n.z * into};
+    }
+    return p;
+}
+
+void Physics::placeCar(PhysVec at, double yaw) {
+    removeCar();
+    m_->havePrev = false;
+    BodyInterface& bi = m_->sys.GetBodyInterface();
+    // The body (sill to belt, the whole length) and the cabin over it; the
+    // centre of mass where a car's is (the engine's low at the front).
+    std::array<CarPart, 3> cp = carParts();
+    Array<Vec3> lower(cp[0].c, cp[0].c + 8), cabin(cp[2].c, cp[2].c + 8);
+    lower.insert(lower.end(), cp[1].c, cp[1].c + 8);
+    StaticCompoundShapeSettings parts;
+    parts.AddShape(Vec3::sZero(), Quat::sIdentity(), new ConvexHullShapeSettings(lower, 0.03f));
+    parts.AddShape(Vec3::sZero(), Quat::sIdentity(), new ConvexHullShapeSettings(cabin, 0.03f));
+    RefConst<Shape> body = parts.Create().Get();
+    RefConst<Shape> shape = OffsetCenterOfMassShapeSettings(Vec3(0, kComY, kComZ) - body->GetCenterOfMass(), body).Create().Get();
+    const Quat q = Quat::sRotation(Vec3::sAxisY(), (float)(yaw + M_PI / 2));
+    BodyCreationSettings bs(shape, toJ({at.x, at.y, at.z + 0.15}), q,  /* (dropped in: its wheels just clear) */ EMotionType::Dynamic, Layers::kMoving);
+    bs.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+    bs.mMassPropertiesOverride.mMass = 1400.0f;
+    bs.mFriction = 0.25f;  // (the body's: paint on grass slides; the tyres' grip is the ground's)
+    m_->car = bi.CreateBody(bs);
+    bi.AddBody(m_->car->GetID(), EActivation::Activate);
+
+    VehicleConstraintSettings vs;
+    vs.mMaxPitchRollAngle = DegreesToRadians(60.0f);
+    auto wheel = [&](float x, float z, bool front) {
+        WheelSettingsWV* w = new WheelSettingsWV;
+        w->mPosition = Vec3(x, kWheelR + kSuspRest, z);  // (the wheel's centre at kWheelR when the springs carry the car)
+        w->mSuspensionDirection = Vec3(0, -1, 0);
+        w->mSteeringAxis = Vec3(0, 1, 0);
+        w->mWheelUp = Vec3(0, 1, 0);
+        w->mWheelForward = Vec3(0, 0, 1);
+        w->mSuspensionMinLength = kSuspMin;
+        w->mSuspensionMaxLength = kSuspMax;
+        // (sag g / w^2 = 0.12 m at 1.45 Hz: kSuspMax - kSuspRest)
+        w->mSuspensionSpring.mFrequency = front ? 1.45f : 1.55f;
+        w->mSuspensionSpring.mDamping = 0.5f;
+        w->mRadius = kWheelR;
+        w->mWidth = kWheelW;
+        w->mMaxSteerAngle = front ? DegreesToRadians(32.0f) : 0.0f;
+        w->mMaxHandBrakeTorque = front ? 0.0f : 4000.0f;
+        w->mMaxBrakeTorque = 2500.0f;
+        return w;
+    };
+    // (Jolt's +x is the car's left.)
+    vs.mWheels = {wheel(kTrackHalf, kFrontAxle, true), wheel(-kTrackHalf, kFrontAxle, true),
+                  wheel(kTrackHalf, kRearAxle, false), wheel(-kTrackHalf, kRearAxle, false)};
+    // Anti-roll bars: soft (Jolt's 1000 N/m). Stiff ones (a road car's
+    // 20 kN/m) barely change the roll in a turn here but lock the sides
+    // together: a wheel dropping off the pavement's edge tips the car.
+    vs.mAntiRollBars.resize(2);
+    vs.mAntiRollBars[0].mLeftWheel = 0, vs.mAntiRollBars[0].mRightWheel = 1, vs.mAntiRollBars[0].mStiffness = 1000.0f;
+    vs.mAntiRollBars[1].mLeftWheel = 2, vs.mAntiRollBars[1].mRightWheel = 3, vs.mAntiRollBars[1].mStiffness = 1000.0f;
+    WheeledVehicleControllerSettings* cs = new WheeledVehicleControllerSettings;
+    cs->mEngine.mMaxTorque = 420.0f;
+    cs->mEngine.mMaxRPM = 6800.0f;
+    cs->mDifferentials.resize(1);
+    cs->mDifferentials[0].mLeftWheel = 0, cs->mDifferentials[0].mRightWheel = 1;  // front-wheel drive
+    vs.mController = cs;
+    m_->vehicle = new VehicleConstraint(*m_->car, vs);
+    m_->tester = new VehicleCollisionTesterCastCylinder(Layers::kMoving);
+    m_->vehicle->SetVehicleCollisionTester(m_->tester);
+    m_->sys.AddConstraint(m_->vehicle);
+    m_->sys.AddStepListener(m_->vehicle);
+}
+
+bool Physics::hasCar() const { return m_->car != nullptr; }
+
+void Physics::removeCar() {
+    if (!m_->car) return;
+    m_->sys.RemoveStepListener(m_->vehicle);
+    m_->sys.RemoveConstraint(m_->vehicle);
+    m_->vehicle = nullptr;
+    BodyInterface& bi = m_->sys.GetBodyInterface();
+    bi.RemoveBody(m_->car->GetID()), bi.DestroyBody(m_->car->GetID());
+    m_->car = nullptr;
+}
+
+void Physics::driveCar(double throttle, double steer, double brake, double handbrake) {
+    if (!m_->car) return;
+    auto* c = static_cast<WheeledVehicleController*>(m_->vehicle->GetController());
+    c->SetDriverInput((float)throttle, (float)steer, (float)brake, (float)handbrake);
+    if (throttle != 0 || steer != 0 || brake != 0 || handbrake != 0) m_->sys.GetBodyInterface().ActivateBody(m_->car->GetID());
+}
+
+PhysVec Physics::Impl::posNow() const { return car ? fromJ(car->GetPosition()) : PhysVec{}; }
+
+double Physics::Impl::yawNow() const {
+    if (!car) return 0;
+    const Vec3 f = car->GetRotation() * Vec3::sAxisZ();
+    return std::atan2(-(double)f.GetZ(), (double)f.GetX());
+}
+
+namespace {
+PhysVec lerpV(PhysVec a, PhysVec b, double t) { return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t}; }
+}  // namespace
+
+PhysVec Physics::carPosition() const { return m_->havePrev ? lerpV(m_->prevPos, m_->posNow(), m_->alpha()) : m_->posNow(); }
+
+double Physics::carYaw() const {
+    const double y = m_->yawNow();
+    return m_->havePrev ? m_->prevYaw + std::remainder(y - m_->prevYaw, 2 * M_PI) * m_->alpha() : y;
+}
+
+double Physics::carSpeed() const {
+    if (!m_->car) return 0;
+    return (m_->car->GetRotation().Conjugated() * m_->car->GetLinearVelocity()).GetZ();
+}
+
+double Physics::carRpm() const { return m_->car ? static_cast<const WheeledVehicleController*>(m_->vehicle->GetController())->GetEngine().GetCurrentRPM() : 0; }
+double Physics::carTilt() const {
+    if (!m_->car) return 0;
+    return std::acos(std::clamp((double)(m_->car->GetRotation() * Vec3::sAxisY()).GetY(), -1.0, 1.0)) * 180.0 / M_PI;
+}
+
+int Physics::carGear() const { return m_->car ? static_cast<const WheeledVehicleController*>(m_->vehicle->GetController())->GetTransmission().GetCurrentGear() : 0; }
+
+std::vector<std::array<PhysVec, 8>> Physics::carBoxes() const {
+    std::vector<std::array<PhysVec, 8>> out = m_->boxesNow();
+    if (m_->havePrev && m_->prevBoxes.size() == out.size())  // (corner by corner: small turns in a step)
+        for (size_t i = 0; i < out.size(); ++i)
+            for (int k = 0; k < 8; ++k) out[i][k] = lerpV(m_->prevBoxes[i][k], out[i][k], m_->alpha());
+    return out;
+}
+
+std::vector<std::array<PhysVec, 8>> Physics::Impl::boxesNow() const {
+    std::vector<std::array<PhysVec, 8>> out;
+    if (!car) return out;
+    // A box in a frame (Jolt: x left, y up, z forward): centre, half extents.
+    auto box = [&](RMat44Arg T, Vec3 c, Vec3 h) {
+        std::array<PhysVec, 8> b;
+        for (int i = 0; i < 8; ++i) {
+            const Vec3 l(c.GetX() + ((i & 1) ? -h.GetX() : h.GetX()), c.GetY() + ((i & 4) ? h.GetY() : -h.GetY()), c.GetZ() + ((i & 2) ? h.GetZ() : -h.GetZ()));
+            b[i] = fromJ(T * l);
+        }
+        out.push_back(b);
+    };
+    const RMat44 T = car->GetWorldTransform();
+    for (const CarPart& p : carParts()) {  // (underside, sides: the body; the cabin)
+        std::array<PhysVec, 8> b;
+        for (int i = 0; i < 8; ++i) b[i] = fromJ(T * p.c[i]);
+        out.push_back(b);
+    }
+    for (uint w = 0; w < 4; ++w) {
+        const RMat44 W = vehicle->GetWheelWorldTransform(w, Vec3::sAxisX(), Vec3::sAxisY());
+        box(W, Vec3::sZero(), Vec3(0.5f * kWheelW, kWheelR, kWheelR));
+    }
+    return out;
 }
 
 void Physics::setSolids(uint64_t key, const std::vector<PhysBox>& boxes) {
@@ -325,6 +572,7 @@ void Physics::setSolids(uint64_t key, const std::vector<PhysBox>& boxes) {
     auto r = cs.Create();
     if (!r.IsValid()) return;
     BodyCreationSettings bs(r.Get(), o, Quat::sIdentity(), EMotionType::Static, Layers::kStatic);
+    bs.mFriction = 0.4f;
     m_->solids[key] = bi.CreateAndAddBody(bs, EActivation::DontActivate);
 }
 
@@ -335,6 +583,7 @@ void Physics::addCell(uint64_t key, PhysCellPtr cell) {
     auto add = [&](const RefConst<Shape>& s) {
         if (!s) return BodyID();
         BodyCreationSettings bs(s, cell->origin, Quat::sIdentity(), EMotionType::Static, Layers::kStatic);
+        bs.mFriction = s == cell->paved ? 1.0f : 0.8f;  // (asphalt, grass)
         return bi.CreateAndAddBody(bs, EActivation::DontActivate);
     };
     c.ground = add(cell->ground), c.paved = add(cell->paved);
@@ -398,6 +647,14 @@ void Physics::removeBody(int body) {
     m_->bodies[body] = BodyID();
 }
 
-void Physics::step(double dt) { m_->sys.Update((float)dt, std::max(1, (int)std::ceil(dt / (1.0 / 60.0))), m_->temp.get(), m_->jobs.get()); }
+// (In fixed 1/60 s steps, the rest carried to the next call; at most 6 a call.)
+void Physics::step(double dt) {
+    constexpr double h = 1.0 / 60.0;
+    m_->acc = std::min(m_->acc + dt, 6 * h);
+    while (m_->acc >= h) {
+        if (m_->car) m_->prevBoxes = m_->boxesNow(), m_->prevPos = m_->posNow(), m_->prevYaw = m_->yawNow(), m_->havePrev = true;
+        m_->sys.Update((float)h, 1, m_->temp.get(), m_->jobs.get()), m_->acc -= h;
+    }
+}
 
 }  // namespace rg

@@ -107,16 +107,17 @@ void Taa::finish() {
 }
 
 SDL_GPUTexture* Taa::resolve(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* scene, SDL_GPUTexture* dist, uint32_t w, uint32_t h, uint32_t ow,
-                             uint32_t oh, const Frame& f) {
+                             uint32_t oh, const Frame& f, SDL_GPUTexture* motion) {
     if (!prepare(scene, dist, w, h, ow, oh, f)) return scene;
+    u_.params[2] = motion ? 1.0f : 0.0f;
     SDL_GPUColorTargetInfo ct{};
     ct.texture = target();
     ct.load_op = SDL_GPU_LOADOP_DONT_CARE;
     ct.store_op = SDL_GPU_STOREOP_STORE;
     SDL_GPURenderPass* rp = SDL_BeginGPURenderPass(cmd, &ct, 1, nullptr);
     SDL_BindGPUGraphicsPipeline(rp, pipe_);
-    const SDL_GPUTextureSamplerBinding tb[3] = {{scene, linear_}, {dist, nearest_}, history()};  // (scene: fetched, or bilinear where there's no history)
-    SDL_BindGPUFragmentSamplers(rp, 0, tb, 3);
+    const SDL_GPUTextureSamplerBinding tb[4] = {{scene, linear_}, {dist, nearest_}, history(), {motion ? motion : dist, nearest_}};  // (scene: fetched, or bilinear where there's no history)
+    SDL_BindGPUFragmentSamplers(rp, 0, tb, 4);
     SDL_PushGPUFragmentUniformData(cmd, 0, &u_, sizeof u_);
     SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
     SDL_EndGPURenderPass(rp);

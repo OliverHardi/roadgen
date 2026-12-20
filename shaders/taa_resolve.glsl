@@ -1,6 +1,6 @@
 // Temporal anti-aliasing's resolve, and upscale (taa.hpp), for taa.frag
 // and post_tone.frag:TAA (which defines TAA_SCENE, TAA_DIST, TAA_HIST,
-// TAA_UBO: its bindings): at the window's size, this frame (drawn smaller,
+// TAA_MOTION, TAA_UBO: its bindings): at the window's size, this frame (drawn smaller,
 // with a sub-pixel offset) blended with the frames before, reprojected by
 // the camera's motion and the opaque pass's distances, clipped to this
 // frame's colours round the pixel. Fifteen looks: five of this frame (a
@@ -9,11 +9,12 @@
 layout(set = 2, binding = TAA_SCENE) uniform sampler2D uScene;  // this frame (linear), the render size
 layout(set = 2, binding = TAA_DIST) uniform sampler2D uDist;   // its distances (m; the sky 65000)
 layout(set = 2, binding = TAA_HIST) uniform sampler2D uHist;   // the frames before (linear), the window's size
+layout(set = 2, binding = TAA_MOTION) uniform sampler2D uMotion;  // things moving on their own: where they were (uv, from now; a: there's one), the render size
 layout(set = 3, binding = TAA_UBO) uniform TaaU {
     vec4 uF, uR, uU;   // the camera: forward, right / fx, up / fy; uF.w, uR.w: this frame's offset (NDC)
     mat4 uPrevVP;      // last frame's camera-relative view matrix (unjittered)
     vec4 uDelta;       // where the camera was then, from now (m)
-    vec4 uP;           // history kept (0: none), the clip's leeway (spreads)
+    vec4 uP;           // history kept (0: none), the clip's leeway (spreads), motion vectors (1: read uMotion)
     vec4 uSize;        // the render size, the window's
 };
 
@@ -82,7 +83,13 @@ vec3 taaResolve(vec2 ndc) {
     vec4 c = uPrevVP * vec4(d * near + uDelta.xyz, 1.0);
     vec2 uvPrev = vec2(0.5 + 0.5 * c.x / c.w, 0.5 - 0.5 * c.y / c.w);
     vec2 uv = uvOut + (uvPrev - uvN);
-    if (c.w <= 0.1 || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return smooth_;
+    bool behind = c.w <= 0.1;
+    // ... unless it moved on its own: its own motion.
+    if (uP.z > 0.5) {
+        vec4 mv = texelFetch(uMotion, clamp(i + nearOff, ivec2(0), lim), 0);
+        if (mv.a > 0.5) uv = uvOut + mv.xy, behind = false;
+    }
+    if (behind || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return smooth_;
 
     vec3 h = fromYCoCg(clipBox(toYCoCg(history(uv)), lo, hi));
     // This frame's share: as much as its sample lands near this pixel's middle (in window pixels), weighted by brightness.

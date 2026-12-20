@@ -37,6 +37,7 @@ struct LP3 { double x, y, z; };
 enum LaneType : uint8_t { kLaneRoad, kLaneTurn, kLaneRing, kLaneEntry, kLaneExit };
 enum LaneWait : uint8_t { kWaitNone, kWaitYield, kWaitStop, kWaitSignal };
 enum LinkType : uint8_t { kLinkNext, kLinkSplit, kLinkMerge };
+enum ConflictRule : uint8_t { kGo, kYield, kFirstCome };
 
 struct LaneLink {
     int to = -1;
@@ -55,7 +56,18 @@ struct LanePath {
     int ix = -1;            // a junction path's junction (index into the list given)
     uint8_t wait = kWaitNone;  // a junction path: what it waits for before entering
     int8_t group = -1;      // ... the signal group, for kWaitSignal
-    float speed = 13.9f;    // m/s
+    uint8_t sigOffset = 0;  // ... its junction's offset into the signal cycle (/256: signalOffset)
+    int8_t turn = 0;        // ... left (1), straight on (0), right (-1)
+    int src = -1;           // ... the lane it comes from (-1: a ring arc)
+    // ... where it meets the junction's other paths (crossing them or
+    // merging into the same lane; not those it parts from or follows on
+    // from): at `at` along it, `otherAt` along `other`, where the two are
+    // first within 2.2 m. rule: who goes first (kGo: this one, kYield: the
+    // other, kFirstCome: whichever got to its line first, an all-way stop).
+    struct Conflict { int other; float at, otherAt; uint8_t rule; };
+    std::vector<Conflict> conflicts;
+    float speed = 13.9f;    // m/s: the road's
+    float drive = 13.9f;    // ... or slower round its tightest bend (its heading's turn over 6 m: 3 m/s^2 across), at least 4
     std::vector<LaneLink> out;
     int in = 0;             // links arriving
     // A road lane's road station at each point; and the lanes running
@@ -76,6 +88,8 @@ struct LaneGraph {
     int offPavement = 0;  // junction paths leaving their junction's pavement
     std::vector<int> offAt;  // ... which
     int sharp = 0;        // junction paths tighter than 4 m radius
+    int uturns = 0;       // at dead ends
+    int conflicts = 0, conflictPairs = 0;  // conflict points (each pair counted once), pairs of paths checked
 };
 
 LaneGraph buildLaneGraph(const std::vector<const Road*>& roads, const std::vector<Intersection>& ixs);

@@ -23,6 +23,7 @@
 #include <cstring>
 #include <numeric>
 #include <array>
+#include <string_view>
 
 namespace rg {
 namespace {
@@ -70,13 +71,16 @@ struct ObjU { float offset[4]; };
 SDL_GPUGraphicsPipeline* pipeline(Gpu& gpu, const char* vs, const char* fs, uint32_t stride,
                                   std::initializer_list<SDL_GPUVertexAttribute> attrs, SDL_GPUTextureFormat colorFormat,
                                   SDL_GPUSampleCount samples, bool wire = false, bool blend = false, bool alphaToCoverage = false,
-                                  bool offscreen = false) {  // (offscreen: one target, no depth)
+                                  bool offscreen = false, uint32_t instStride = 0) {  // (offscreen: one target, no depth; instStride: a second buffer, a step an instance)
     SDL_GPUShader* v = gpu.shader(vs);
     SDL_GPUShader* f = gpu.shader(fs);
     if (!v || !f) return nullptr;
-    SDL_GPUVertexBufferDescription vb{};
-    vb.pitch = stride;
-    vb.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    SDL_GPUVertexBufferDescription vbs[2] = {};
+    vbs[0].pitch = stride;
+    vbs[0].input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    vbs[1].slot = 1, vbs[1].pitch = instStride, vbs[1].input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE;
+    const SDL_GPUVertexBufferDescription& vb = vbs[0];
+    (void)vb;
     std::vector<SDL_GPUVertexAttribute> at(attrs);
     SDL_GPUColorTargetDescription ct{};
     ct.format = colorFormat;
@@ -92,8 +96,8 @@ SDL_GPUGraphicsPipeline* pipeline(Gpu& gpu, const char* vs, const char* fs, uint
     SDL_GPUGraphicsPipelineCreateInfo ci{};
     ci.vertex_shader = v;
     ci.fragment_shader = f;
-    ci.vertex_input_state.vertex_buffer_descriptions = &vb;
-    ci.vertex_input_state.num_vertex_buffers = 1;
+    ci.vertex_input_state.vertex_buffer_descriptions = vbs;
+    ci.vertex_input_state.num_vertex_buffers = instStride ? 2 : 1;
     ci.vertex_input_state.vertex_attributes = at.data();
     ci.vertex_input_state.num_vertex_attributes = (uint32_t)at.size();
     ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
@@ -121,19 +125,22 @@ SDL_GPUGraphicsPipeline* pipeline(Gpu& gpu, const char* vs, const char* fs, uint
 // Box (camera-relative) against the frustum planes (a, b, c, d: inside when >= 0).
 // Into the shadow maps: depth only (shadows.hpp).
 SDL_GPUGraphicsPipeline* depthPipeline(Gpu& gpu, const char* vs, const char* fs, uint32_t stride,
-                                       std::initializer_list<SDL_GPUVertexAttribute> attrs) {
+                                       std::initializer_list<SDL_GPUVertexAttribute> attrs, uint32_t instStride = 0) {
     SDL_GPUShader* v = gpu.shader(vs);
     SDL_GPUShader* f = gpu.shader(fs);
     if (!v || !f) return nullptr;
-    SDL_GPUVertexBufferDescription vb{};
-    vb.pitch = stride;
-    vb.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    SDL_GPUVertexBufferDescription vbs[2] = {};
+    vbs[0].pitch = stride;
+    vbs[0].input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    vbs[1].slot = 1, vbs[1].pitch = instStride, vbs[1].input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE;
+    const SDL_GPUVertexBufferDescription& vb = vbs[0];
+    (void)vb;
     std::vector<SDL_GPUVertexAttribute> at(attrs);
     SDL_GPUGraphicsPipelineCreateInfo ci{};
     ci.vertex_shader = v;
     ci.fragment_shader = f;
-    ci.vertex_input_state.vertex_buffer_descriptions = &vb;
-    ci.vertex_input_state.num_vertex_buffers = 1;
+    ci.vertex_input_state.vertex_buffer_descriptions = vbs;
+    ci.vertex_input_state.num_vertex_buffers = instStride ? 2 : 1;
     ci.vertex_input_state.vertex_attributes = at.data();
     ci.vertex_input_state.num_vertex_attributes = (uint32_t)at.size();
     Shadows::depthOnly(ci);
@@ -1667,6 +1674,19 @@ bool View3D::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount
     // The water's reflections traced at half the resolution (into ssr_), before the water's own pass reads them.
     waterTracePipe_ = pipeline(gpu, "water.vert", "water.frag:TRACE", 8, {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0}},
                                SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_SAMPLECOUNT_1, false, false, false, true);
+    motionPipe_ = pipeline(gpu, "motion.vert", "motion.frag", 24,
+                           {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 12}},
+                           SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_SAMPLECOUNT_1, false, false, false, true);
+    trafficPipe_ = pipeline(gpu, "traffic.vert", "road.frag", 16,
+                            {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12},
+                             {2, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0}, {3, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16},
+                             {4, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 32}},
+                            colorFormat, samples, false, false, false, false, sizeof(TrafficInst));
+    trafficMotionPipe_ = pipeline(gpu, "motion_traffic.vert", "motion.frag", 16,
+                                  {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12},
+                                   {2, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0}, {3, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16},
+                                   {4, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 32}},
+                                  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_SAMPLECOUNT_1, false, false, false, true, sizeof(TrafficInst));
     roadPipe_ = pipeline(gpu, "road.vert", "road.frag", 16,
                          {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12}}, colorFormat,
                          samples);
@@ -1689,6 +1709,11 @@ bool View3D::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount
     if (!terrainPipe_ || !roadPipe_ || !waterPipe_) return false;
     if (shadows.init(gpu)) {
         terrainShadowPipe_ = depthPipeline(gpu, "terrain.vert", "shadow.frag", 8, {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0}});
+        trafficShadowPipe_ = depthPipeline(gpu, "traffic.vert:SHADOW", "shadow.frag", 16,
+                                           {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12},
+                                            {2, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0}, {3, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16},
+                                            {4, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 32}},
+                                           sizeof(TrafficInst));
         roadShadowPipe_ = depthPipeline(gpu, "road.vert:SHADOW", "shadow.frag", 16,
                                         {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12}});
         signShadowPipe_ = depthPipeline(gpu, "sign.vert:SHADOW", "shadow.frag", sizeof(SignVtx),
@@ -1785,9 +1810,17 @@ void View3D::shutdown() {
     if (terrainFastPipe_) SDL_ReleaseGPUGraphicsPipeline(d, terrainFastPipe_);
     if (terrainWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, terrainWirePipe_);
     if (roadPipe_) SDL_ReleaseGPUGraphicsPipeline(d, roadPipe_);
+    if (motionPipe_) SDL_ReleaseGPUGraphicsPipeline(d, motionPipe_), motionPipe_ = nullptr;
+    for (SDL_GPUGraphicsPipeline** p : {&trafficPipe_, &trafficShadowPipe_, &trafficMotionPipe_})
+        if (*p) SDL_ReleaseGPUGraphicsPipeline(d, *p), *p = nullptr;
+    for (SDL_GPUBuffer** b : {&trafficMeshVb_, &trafficInstVb_})
+        if (*b) gpu_->releaseBuffer(*b), *b = nullptr;
+    if (motion_) SDL_ReleaseGPUTexture(d, motion_), motion_ = nullptr;
+    if (motionVb_) gpu_->releaseBuffer(motionVb_), motionVb_ = nullptr;
     if (lampPipe_) SDL_ReleaseGPUGraphicsPipeline(d, lampPipe_);
     if (lanesMesh_.vb) gpu_->releaseBuffer(lanesMesh_.vb), lanesMesh_.vb = nullptr;
     if (solidsMesh_.vb) gpu_->releaseBuffer(solidsMesh_.vb), solidsMesh_.vb = nullptr;
+    if (carMesh_.vb) gpu_->releaseBuffer(carMesh_.vb), carMesh_.vb = nullptr;
     if (roadWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, roadWirePipe_);
     if (waterPipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterPipe_);
     if (waterWirePipe_) SDL_ReleaseGPUGraphicsPipeline(d, waterWirePipe_);
@@ -2324,12 +2357,14 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
     if (physOn) updatePhysics(T, workers, cam.xy, roads, intersections);
     // The lane graph, for checking (rebuilt when the roads or junctions
     // change, at most every 30 frames), and its mesh round the camera.
-    if (showLanes) {
+    simClock_ += simDt;  // (traffic and the signals' lamps run on it)
+    if (showLanes || traffic.on) {
         uint64_t h = hashCombine(goresSig_, roads.size());
         for (const RoadRef& rr : roads) h = hashCombine(h, rr.key * 2 + (rr.road->finalized ? 1 : 0));
         for (const Intersection& ix : intersections)
             h = hashCombine(h, (uint64_t)std::llround(ix.pos.x * 10) ^ ((uint64_t)std::llround(ix.pos.y * 10) << 20) ^ ix.legs.size());
         // (On a worker, from copies of the roads: each copied again only when it changes.)
+        lanesWant_ = h;
         if (h != lanesSig_ && !lanesInflight_ && frame_ >= lanesBuilt_ + 30) {
             std::vector<std::shared_ptr<const Road>> rs;
             for (const RoadRef& rr : roads) {
@@ -2358,10 +2393,12 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
             }
             if (g) {
                 lanes_ = std::move(*g), lanesInflight_ = false, lanesAt_ = {1e30, 1e30};
+                traffic.remap(lanes_);
                 if (std::getenv("RG_LANES")) std::printf("lanes: built in %.1f ms (on a worker)\n", lanesMs_), reportLaneGraph(lanes_);
             }
         }
-        if (dist(cam.xy, lanesAt_) > 800.0) buildLanesMesh(), lanesAt_ = cam.xy;
+        if (showLanes && dist(cam.xy, lanesAt_) > 800.0) buildLanesMesh(), lanesAt_ = cam.xy;
+        updateTraffic();
     }
     static const std::vector<SignLeg> noLegs;
     static const std::vector<ExitSign> noExits;
@@ -2681,6 +2718,47 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
     }
     if (showLanes && lanesMesh_.vb) drawList_.push_back(&lanesMesh_);
     if (solidsMesh_.vb) drawList_.push_back(&solidsMesh_);
+    if (carMesh_.vb) gpu_->releaseBuffer(carMesh_.vb), carMesh_.vb = nullptr;
+    if (motionVb_) gpu_->releaseBuffer(motionVb_), motionVb_ = nullptr;
+    motionCount_ = 0;
+    if (!carBoxes.empty()) {  // (motion: the same faces, each corner now and then)
+        const bool prev = haveLast_ && lastCarBoxes_.size() == carBoxes.size();
+        std::vector<float> mv;
+        static const int faces[6][4] = {{4, 5, 7, 6}, {0, 1, 3, 2}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 3, 7, 5}};
+        for (size_t i = 0; i < carBoxes.size(); ++i)
+            for (const auto& f : faces)
+                for (int t : {0, 1, 2, 0, 2, 3}) {
+                    const PhysVec& a = carBoxes[i][f[t]];
+                    const PhysVec& b = prev ? lastCarBoxes_[i][f[t]] : a;
+                    const double* lc = prev ? lastCam_ : nullptr;
+                    mv.insert(mv.end(), {(float)(a.x - cam.xy.x), (float)(a.y - cam.xy.y), (float)(a.z - cam.z),
+                                         (float)(b.x - (lc ? lc[0] : cam.xy.x)), (float)(b.y - (lc ? lc[1] : cam.xy.y)), (float)(b.z - (lc ? lc[2] : cam.z))});
+                }
+        motionCount_ = (uint32_t)(mv.size() / 6);
+        motionVb_ = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)(mv.size() * 4));
+        gpu_->uploadBuffer(motionVb_, mv.data(), (uint32_t)(mv.size() * 4));
+    }
+    lastCarBoxes_ = carBoxes;
+    lastCam_[0] = cam.xy.x, lastCam_[1] = cam.xy.y, lastCam_[2] = cam.z;
+    if (!carBoxes.empty()) {  // (placeholder boxes: a red body (underside, sides), a dark cabin, black wheels)
+        std::vector<uint8_t> data;
+        Builder B{data, carBoxes[0][0].x, carBoxes[0][0].y};
+        for (size_t i = 0; i < carBoxes.size(); ++i) {
+            const uint32_t k = i <= 1 ? col(176, 32, 28) : i == 2 ? col(52, 58, 66) : col(24, 24, 26);
+            P3 q[8];
+            for (int j = 0; j < 8; ++j) q[j] = {carBoxes[i][j].x, carBoxes[i][j].y, carBoxes[i][j].z};
+            B.quad(q[4], q[5], q[7], q[6], shade(k, 1.1)), B.quad(q[0], q[1], q[3], q[2], shade(k, 0.6));  // top, bottom
+            B.quad(q[0], q[1], q[5], q[4], shade(k, 0.85)), B.quad(q[2], q[3], q[7], q[6], k);          // back, front
+            B.quad(q[0], q[2], q[6], q[4], shade(k, 0.95)), B.quad(q[1], q[3], q[7], q[5], shade(k, 0.95));  // sides
+        }
+        carMesh_.count = (uint32_t)(data.size() / 16);
+        carMesh_.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
+        gpu_->uploadBuffer(carMesh_.vb, data.data(), (uint32_t)data.size());
+        carMesh_.ox = B.ox, carMesh_.oy = B.oy;
+        carMesh_.bounds = Box{{B.ox - 8, B.oy - 8}, {B.ox + 8, B.oy + 8}};
+        carMesh_.zmin = carBoxes[0][0].z - 8, carMesh_.zmax = carBoxes[0][0].z + 8;
+        drawList_.push_back(&carMesh_);
+    }
     // --- select terrain nodes (and note the tiles still missing)
     nodes_.clear();
     want_.clear();
@@ -3157,6 +3235,7 @@ void View3D::drawCasters(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, con
             SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
         }
     }
+    if (trafficCount_ && trafficShadowPipe_) SDL_BindGPUGraphicsPipeline(pass, trafficShadowPipe_), drawTraffic(pass, nullptr);
     trees.drawShadow(cmd, pass, viewProj, twoPlanes, faceCamera, reach);
 }
 
@@ -3203,8 +3282,47 @@ bool View3D::renderAo(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, uint32_
     return ssao.render(cmd, sceneColor_, target, sceneDist_, w, h, f);
 }
 
+void View3D::renderMotion(SDL_GPUCommandBuffer* cmd) {
+    if (!motion_ || !motionPipe_) return;
+    SDL_GPUColorTargetInfo ct{};
+    ct.texture = motion_;
+    ct.clear_color = {0, 0, 0, 0};
+    ct.load_op = SDL_GPU_LOADOP_CLEAR;
+    ct.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass* rp = SDL_BeginGPURenderPass(cmd, &ct, 1, nullptr);
+    if (motionCount_ && motionVb_ && sceneDist_) {
+        struct { float vp[16], flat[16], prev[16]; } u;
+        std::memcpy(u.vp, viewProj_, sizeof u.vp);
+        std::memcpy(u.flat, viewProjFlat_, sizeof u.flat);
+        std::memcpy(u.prev, haveLast_ ? lastFlat_ : viewProjFlat_, sizeof u.prev);
+        SDL_BindGPUGraphicsPipeline(rp, motionPipe_);
+        const SDL_GPUBufferBinding vb{motionVb_, 0};
+        SDL_BindGPUVertexBuffers(rp, 0, &vb, 1);
+        const SDL_GPUTextureSamplerBinding tb{sceneDist_, nearest_};
+        SDL_BindGPUFragmentSamplers(rp, 0, &tb, 1);
+        SDL_PushGPUVertexUniformData(cmd, 0, &u, sizeof u);
+        SDL_DrawGPUPrimitives(rp, motionCount_, 1, 0, 0);
+    }
+    if (trafficCount_ && trafficMotionPipe_ && sceneDist_) {
+        struct { float vp[16], flat[16], prev[16]; } u;
+        std::memcpy(u.vp, viewProj_, sizeof u.vp);
+        std::memcpy(u.flat, viewProjFlat_, sizeof u.flat);
+        std::memcpy(u.prev, haveLast_ ? lastFlat_ : viewProjFlat_, sizeof u.prev);
+        SDL_BindGPUGraphicsPipeline(rp, trafficMotionPipe_);
+        const SDL_GPUTextureSamplerBinding tb{sceneDist_, nearest_};
+        SDL_BindGPUFragmentSamplers(rp, 0, &tb, 1);
+        SDL_PushGPUVertexUniformData(cmd, 0, &u, sizeof u);
+        drawTraffic(rp, nullptr);
+    }
+    SDL_EndGPURenderPass(rp);
+    std::memcpy(lastFlat_, viewProjFlat_, sizeof lastFlat_);
+    haveLast_ = true;
+}
+
 void View3D::setScene(Gpu& gpu, SDL_GPUTexture* color, SDL_GPUTexture* dist, uint32_t w, uint32_t h) {
     sceneColor_ = color, sceneDist_ = dist;
+    if (motion_) SDL_ReleaseGPUTexture(gpu.device(), motion_);
+    motion_ = gpu.texture(w, h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
     if (ssr_) SDL_ReleaseGPUTexture(gpu.device(), ssr_);
     ssrW_ = std::max(1u, (w + 1) / 2), ssrH_ = std::max(1u, (h + 1) / 2);
     ssr_ = gpu.texture(ssrW_, ssrH_, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
@@ -3385,6 +3503,12 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
         SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
         SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
     }
+    if (trafficCount_ && trafficPipe_ && !wireframe) {  // (the same lighting as the roads: road.frag, its bindings as they are)
+        SDL_BindGPUGraphicsPipeline(pass, trafficPipe_);
+        bindGround();
+        SDL_BindGPUFragmentSamplers(pass, 3, shadowMaps, 2);
+        drawTraffic(pass, nullptr);
+    }
     // The signals' lit lenses (which are lit: lamp.vert, from the time).
     if (lampPipe_ && signals.on && !wireframe) {
         bool bound = false;
@@ -3393,7 +3517,7 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
             if (!bound) {
                 SDL_BindGPUGraphicsPipeline(pass, lampPipe_);
                 const double cyc = std::max(1.0, signals.cycle());
-                const float lu[8] = {(float)std::fmod((double)SDL_GetTicks() / 1000.0 + signals.timeShift, cyc), (float)cyc, signals.greenMajor,
+                const float lu[8] = {(float)std::fmod(simClock_ + signals.timeShift, cyc), (float)cyc, signals.greenMajor,
                                      signals.greenMinor, signals.amber, signals.allRed, signals.intensity, signals.minPixels};
                 SDL_PushGPUVertexUniformData(cmd, 2, lu, sizeof(lu));
                 bound = true;
@@ -3727,6 +3851,19 @@ void View3D::checkPhysics(V2 focus, const std::vector<RoadRef>& roads, const std
     const double rayUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / std::max<size_t>(pts.size(), 1);
     std::printf("phys: %zu rays onto lanes (%.2f us each): %d missed, error mean %.3f m, worst %.3f m at (%.0f, %.0f) (%+.2f), over 5 cm %d, over 15 cm %d\n",
                 pts.size(), rayUs, miss, sum / std::max<size_t>(pts.size() - miss, 1), worst, worstAt.x, worstAt.y, worstAt.z, over5, over15);
+    // The camera's ball (1 m) flown down onto the lanes from 3.5 m up.
+    {
+        int n = 0, bad = 0;
+        double worst = 0;
+        for (size_t k = 0; k < pts.size(); k += 3) {
+            const Pt& p = pts[k];
+            const PhysVec e = phys_->slideSphere({p.p.x, p.p.y, p.z + 3.5}, {0, 0, -10}, 1.0);  // (from under any bridge over it)
+            const double err = e.z - (p.z + 1.0);
+            ++n, worst = std::max(worst, std::abs(err)), bad += std::abs(err) > 0.1;
+            if (std::abs(err) > 0.1 && bad <= 6) std::printf("phys:   ball off by %+.2f at (%.1f, %.1f) kind %d\n", err, p.p.x, p.p.y, p.kind);
+        }
+        std::printf("phys: camera ball dropped onto %d points: worst %.3f m off resting on them, %d over 10 cm\n", n, worst, bad);
+    }
     // Sideways from the lanes on bridges, at half a metre: into the parapets
     // (how far past the paved edge).
     {
@@ -3778,6 +3915,142 @@ void View3D::checkPhysics(V2 focus, const std::vector<RoadRef>& roads, const std
     }
     std::printf("phys: %zu boxes dropped: %d fell through, resting error mean %.3f m, worst %.3f m; a step %.0f us\n", balls.size(), fell,
                 dsum / std::max<size_t>(balls.size() - fell, 1), dmax, stepUs);
+}
+
+}  // namespace rg
+
+namespace rg {
+
+// The cars (placeholder boxes, one set each kind, kCarKinds' sizes): body
+// (painted), cabin (glass; a pickup's cab), four wheels; their frame x
+// forward, y left, z up, from the ground under the middle.
+void View3D::buildTrafficMesh() {
+    std::vector<uint8_t> data;
+    Builder B{data, 0, 0};
+    auto box = [&](double x0, double x1, double y0, double y1, double z0, double z1, uint32_t k) {
+        P3 q[8];
+        for (int i = 0; i < 8; ++i) q[i] = {(i & 1) ? x1 : x0, (i & 2) ? y1 : y0, (i & 4) ? z1 : z0};
+        B.quad(q[4], q[5], q[7], q[6], shade(k, 1.1)), B.quad(q[0], q[1], q[3], q[2], shade(k, 0.6));
+        B.quad(q[0], q[2], q[6], q[4], shade(k, 0.85)), B.quad(q[1], q[3], q[7], q[5], k);
+        B.quad(q[0], q[1], q[5], q[4], shade(k, 0.95)), B.quad(q[2], q[3], q[7], q[6], shade(k, 0.95));
+    };
+    const uint32_t paint = col(255, 255, 255, 255), glass = col(46, 52, 60, 0), tyre = col(22, 22, 24, 0);
+    for (int k = 0; k < kCarKindCount; ++k) {
+        const CarKind& K = kCarKinds[k];
+        trafficKindFirst_[k] = (uint32_t)(data.size() / 16);
+        const double hl = 0.5 * K.len, hw = 0.5 * K.width, tw = 0.11;
+        if (std::string_view(K.name) == "pickup") {  // (the bed: a floor and its walls, open on top)
+            const double bedFront = K.cabinRear - 0.08, wall = 0.06, floor = K.belt - 0.48;
+            box(K.cabinRear, hl, -hw, hw, K.sill, K.belt, paint);  // (the cab's lower half and the nose)
+            box(-hl, bedFront, -hw, hw, K.sill, floor, paint);
+            box(-hl, bedFront, -hw, -hw + wall, floor, K.belt, paint), box(-hl, bedFront, hw - wall, hw, floor, K.belt, paint);
+            box(-hl, -hl + wall, -hw + wall, hw - wall, floor, K.belt, paint), box(bedFront - wall, bedFront, -hw + wall, hw - wall, floor, K.belt, paint);
+        } else {
+            box(-hl, hl, -hw, hw, K.sill, K.belt, paint);
+        }
+        box(K.cabinRear, K.cabinFront, -hw + K.cabinInset, hw - K.cabinInset, K.belt, K.height, glass);
+        for (double x : {(double)K.rearAxle, (double)K.frontAxle})
+            for (double y : {-0.5 * K.track, 0.5 * K.track}) box(x - K.wheelR, x + K.wheelR, y - tw, y + tw, 0.0, 2.0 * K.wheelR, tyre);
+        trafficKindVerts_[k] = (uint32_t)(data.size() / 16) - trafficKindFirst_[k];
+    }
+    trafficMeshVerts_ = (uint32_t)(data.size() / 16);
+    trafficMeshVb_ = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
+    gpu_->uploadBuffer(trafficMeshVb_, data.data(), (uint32_t)data.size());
+}
+
+// The cars stepped (simDt), their instances (from the camera now, and the
+// last frame's from the camera then).
+void View3D::updateTraffic() {
+    trafficCount_ = 0;
+    for (uint32_t& n : trafficKindCount_) n = 0;
+    if (!traffic.on || !gpu_) return;
+    static const bool off = std::getenv("RG_NOTRAFFIC") != nullptr;
+    if (off) {
+        traffic.on = false;
+        return;
+    }
+    static const char* warm = std::getenv("RG_TRAFFIC");
+    const auto tU = std::chrono::steady_clock::now();
+    traffic.signals = signals;
+    traffic.update(lanes_, cam.xy, simDt, simClock_ + signals.timeShift);
+    if (warm && frame_ % 120 == 0)
+        std::printf("traffic: a frame's update %.3f ms (%zu cars)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tU).count(), traffic.cars().size());
+    const auto& cars = traffic.cars();
+    if (cars.empty()) return;
+    if (!trafficMeshVb_) buildTrafficMesh();
+    std::vector<TrafficInst> inst;
+    inst.reserve(cars.size());
+    const bool prev = haveLast_;
+    // (grouped by kind: a draw each)
+    uint32_t start[kCarKindCount] = {};
+    for (const TrafficCar& c : cars) ++trafficKindCount_[c.kind];
+    for (int k = 0, n = 0; k < kCarKindCount; ++k) start[k] = n, n += trafficKindCount_[k], trafficKindStart_[k] = start[k];
+    inst.resize(cars.size());
+    for (const TrafficCar& c : cars) {
+        TrafficInst t;
+        t.cur[0] = (float)(c.x - cam.xy.x), t.cur[1] = (float)(c.y - cam.xy.y), t.cur[2] = (float)(c.z - cam.z), t.cur[3] = (float)c.yaw;
+        const double* lc = prev ? lastCam_ : nullptr;
+        t.prev[0] = (float)(c.px - (lc ? lc[0] : cam.xy.x)), t.prev[1] = (float)(c.py - (lc ? lc[1] : cam.xy.y)), t.prev[2] = (float)(c.pz - (lc ? lc[2] : cam.z));
+        t.prev[3] = (float)(c.yaw + std::remainder(c.pyaw - c.yaw, 2 * M_PI));
+        t.paint[0] = (float)(c.paint & 255) / 255.0f, t.paint[1] = (float)((c.paint >> 8) & 255) / 255.0f, t.paint[2] = (float)((c.paint >> 16) & 255) / 255.0f;
+        t.paint[3] = (float)c.pitch;
+        inst[start[c.kind]++] = t;
+    }
+    const uint32_t bytes = (uint32_t)(inst.size() * sizeof(TrafficInst));
+    if (bytes > trafficInstCap_) {
+        if (trafficInstVb_) gpu_->releaseBuffer(trafficInstVb_);
+        trafficInstCap_ = std::max<uint32_t>(bytes * 2, 64 * sizeof(TrafficInst));
+        trafficInstVb_ = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, trafficInstCap_);
+    }
+    gpu_->uploadBuffer(trafficInstVb_, inst.data(), bytes);
+    trafficCount_ = (uint32_t)inst.size();
+}
+
+void View3D::drawTraffic(SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* pipe) {
+    if (pipe) SDL_BindGPUGraphicsPipeline(pass, pipe);
+    for (int k = 0; k < kCarKindCount; ++k) {
+        if (!trafficKindCount_[k]) continue;
+        const SDL_GPUBufferBinding vb[2] = {{trafficMeshVb_, 0}, {trafficInstVb_, (uint32_t)(trafficKindStart_[k] * sizeof(TrafficInst))}};
+        SDL_BindGPUVertexBuffers(pass, 0, vb, 2);
+        SDL_DrawGPUPrimitives(pass, trafficKindVerts_[k], trafficKindCount_[k], trafficKindFirst_[k], 0);
+    }
+}
+
+}  // namespace rg
+
+namespace rg {
+
+// RG_TRAFFIC=seconds (shots, once all's built): so long driven at once (in
+// 0.05 s steps), with how it went every 10 s.
+void View3D::warmTraffic(double T) {
+    trafficWarmed_ = true;
+    {  // (the dead ends round here, by their U-turns)
+        int n = 0;
+        for (const LanePath& L : lanes_.lanes)
+            if (L.type == kLaneTurn && L.ix < 0 && !L.pts.empty() && dist(V2{L.pts[0].x, L.pts[0].y}, cam.xy) < 1000.0 && n++ < 6)
+                std::printf("traffic: a U-turn at (%.0f %.0f)\n", L.pts[0].x, L.pts[0].y);
+        std::printf("traffic: %d U-turns within 1 km\n", n);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (double t = 0; t < T; t += 0.05) {
+        simClock_ += 0.05;
+        traffic.signals = signals;
+        traffic.update(lanes_, cam.xy, 0.05, simClock_ + signals.timeShift);
+        if (std::fmod(t + 1e-6, 10.0) < 0.05 || t + 0.05 >= T) {
+            const auto& cs = traffic.cars();
+            double vs = 0;
+            int stopped = 0;
+            for (const TrafficCar& c : cs) vs += c.v, stopped += c.v < 0.5;
+            const Traffic::Stats& st = traffic.stats();
+            std::printf("traffic %3.0f s: %zu cars (mean %.1f km/h, %d stopped), spawned %zu, gone %zu (%zu at dead ends, %zu turned round there); overlaps %zu following (worst %.2f m), %zu at joins; longest stop %.0f s\n",
+                        t + 0.05, cs.size(), cs.empty() ? 0.0 : vs / cs.size() * 3.6, stopped, st.spawned, st.despawned, st.deadEnds, st.uturns, st.overlaps,
+                        st.worstOverlap, st.joinOverlaps, st.maxStuck);
+            std::printf("          junctions: %zu entries (%zu merges), %zu uncommitted (%zu on red), %zu past a stop sign; clashes %zu; stuck over 60 s %zu\n", st.entries, st.merges,
+                        st.uncommitted, st.onRed, st.ranStop, st.clashes, st.stuck60);
+            std::printf("          lane changes: %zu by choice, %zu needed (%zu let in), %zu given up; overlaps after a change %zu; pose jumps %zu\n", st.lcChoice, st.lcNeed, st.letIn, st.gaveUp, st.lcOverlaps, st.poseJumps);
+        }
+    }
+    std::printf("traffic: %.0f s driven in %.0f ms\n", T, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
 }  // namespace rg
