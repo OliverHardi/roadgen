@@ -22,6 +22,7 @@ layout(location = 0) out vec3 vRel;
 layout(location = 1) out vec3 vNormal;
 layout(location = 2) out vec3 vColor;
 layout(location = 3) out float vT;
+layout(location = 4) out vec3 vCrush;  // how crushed (0..1), the way it lies (unit, xy)
 
 // The Earth's curvature: the ground falls away from the camera by d^2 / 2R (126 m at 40 km), times the Sky's curvature setting.
 #define kCurve (uPetalVar.y)
@@ -35,9 +36,13 @@ void main() {
     pos.xy += b.q.zw * bend;
     pos.z -= 0.5 * dot(b.q.zw, b.q.zw) / max(uDraw.z * sh, 0.01) * bend;
     pos += b.p.xyz;
-    vNormal = normalize(mix(normalize(n), vec3(0.0, 0.0, 1.0), uDraw.y));
+    float cq = floor(b.c.w * 0.25), petal = b.c.w - 4.0 * cq, crushed = cq / 255.0;
+    // (crushed: lying flat, it shades as the ground it covers)
+    vNormal = normalize(mix(normalize(n), vec3(0.0, 0.0, 1.0), max(uDraw.y, crushed)));
+    float pl = length(b.q.zw);
+    vCrush = vec3(crushed, pl > 1e-4 ? b.q.zw / pl : vec2(0.0));
     if (aPart < 0.5) vColor = b.c.rgb;
-    else if (aPart < 1.5) vColor = uPetal[int(b.c.w)].rgb * (1.0 + uPetalVar.x * (2.0 * fract(b.c.w) - 1.0));
+    else if (aPart < 1.5) vColor = uPetal[int(petal)].rgb * (1.0 + uPetalVar.x * (2.0 * fract(petal) - 1.0));
     else vColor = uCentre.rgb;
     vT = aT;
     pos.z -= dot(pos.xy, pos.xy) * kCurve;

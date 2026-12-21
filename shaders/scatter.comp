@@ -13,16 +13,17 @@ layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) uniform sampler2DArray uHeights;  // (height, forest, detail mask, water), per tile
 layout(set = 0, binding = 1) uniform sampler2DArray uMask;     // where grass grows (0..1; g: clear of the roads), level-0 tiles, 0.5 m
+layout(set = 0, binding = 2) uniform sampler2D uCrushTex;      // crushed grass round the camera (crush.hpp): how hard, the push
 struct Chunk {
     vec4 a;   // origin - camera (xy), tile layer, the most of the full density it keeps anywhere
     vec4 b;   // origin within its node (m, xy), -, -
     ivec4 c;  // chunk cell (world, xy), candidates, -
 };
-layout(std430, set = 0, binding = 2) readonly buffer Chunks { Chunk chunks[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Chunks { Chunk chunks[]; };
 // Everything per tuft the vertex shader needs, worked out here once:
 // p: base - camera, height scale; q: footprint (cos, sin of its turn, times
 // its scale), its top's push by the wind (m); c: colour, petal colour
-// (palette index + brightness, 0..1, in the fraction).
+// (palette index + brightness, 0..1, in the fraction), plus 4 x how flat it shades (0..255).
 struct Inst { vec4 p; vec4 q; vec4 c; };
 layout(std430, set = 1, binding = 0) buffer Insts { Inst insts[]; };  // near list, then far list
 // Per list an indexed indirect draw: indices, instances, first index, vertex offset, first instance.
@@ -43,6 +44,7 @@ layout(set = 2, binding = 0) uniform U {
     vec4 uTexMean;    // the ground texture's mean colour (rgb), edge decay (0..1)
     vec4 uMul;        // overall colour multiplier (rgb), -
     vec4 uClump;      // clump size (m), cover (0..1; 1: no clumps), colour clumping (0..1), petal colours used
+    vec4 uCrush;      // the crushed grass's corner - camera (m, xy), 1 / its extent, on
 };
 
 const float TN = 32.0;  // height samples per node side (2 m)
@@ -56,9 +58,14 @@ vec4 S(vec2 t, int layer) {
 }
 
 // Value noise, periodic every 4096 m (so the camera's position modulo 4096 can be used).
+// (an integer hash, not fract(sin()): far cheaper, and the same on every GPU; -1..1)
 float hash(vec2 c, float period) {
-    c = mod(c, period);
-    return fract(sin(dot(c, vec2(127.1, 311.7))) * 43758.5453) * 2.0 - 1.0;
+    uvec2 u = uvec2(mod(c, period));
+    uint h = u.x * 1597334673u ^ u.y * 3812015801u;
+    h = (h ^ (h >> 16)) * 0x7feb352du;
+    h = (h ^ (h >> 15)) * 0x846ca68bu;
+    h ^= h >> 16;
+    return float(h >> 8) * (2.0 / 16777215.0) - 1.0;
 }
 float vnoise(vec2 p, float cell) {
     vec2 q = p / cell, c = floor(q), f = q - c;
@@ -227,6 +234,28 @@ void main() {
     float flutter = sin(time * (2.5 + 2.0 * r) + r * 40.0) * 0.08;
     vec2 push = (wd * (0.25 + 0.75 * gust) * (0.7 + 0.6 * r) + vec2(-wd.y, wd.x) * flutter) * uWind.z * h;
 
+    // Crushed (driven over): lying down along the push (each a little its
+    // own way), its top 7 cm up; standing back up as it fades.
+    float crushed = 0.0, flatness = 0.0;  // (flatness: how much it shades as lying flat: tyres' tracks full, under a body less)
+    if (uCrush.w > 0.5) {
+        vec2 cuv = (rel - uCrush.xy) * uCrush.z;
+        if (all(greaterThan(cuv, vec2(0.002))) && all(lessThan(cuv, vec2(0.998)))) {
+            vec4 cr = textureLod(uCrushTex, cuv, 0.0);
+            crushed = smoothstep(0.0, 1.0, clamp(cr.r, 0.0, 1.0));
+            flatness = pow(clamp(cr.r, 0.0, 1.0), 3.0);
+            if (crushed > 0.01) {
+                float dl = length(cr.gb);
+                vec2 dir = dl > 1e-3 ? cr.gb / dl : vec2(cos(yaw), sin(yaw));
+                float j = (fract(r * 13.7 + 0.31) - 0.5) * 0.9;
+                dir = vec2(dir.x * cos(j) - dir.y * sin(j), dir.x * sin(j) + dir.y * cos(j));
+                float P = 0.9 * h, zt = 0.07;
+                float a = 0.5 * (zt + sqrt(zt * zt + 2.0 * P * P));  // (its height so the bend's top ends at zt)
+                push = mix(push, dir * P, crushed);
+                sh *= mix(1.0, a / h, crushed);
+            }
+        }
+    }
+
     // Colour: the base colour toward the terrain palette's colour here and
     // the ground texture's; drier in patches; varied per tuft (brightness,
     // hue); saturation; brightness.
@@ -234,8 +263,10 @@ void main() {
     col = mix(col, uTexMean.rgb, uBase.w);
     col = mix(col, uDryCol.rgb, dry);
     float r2 = fract(r * 7.31 + 0.17);
-    col *= mix(vec3(1.0), r2 < 0.5 ? vec3(1.10, 1.04, 0.80) : vec3(0.88, 1.0, 1.10), uDryCol.w * abs(2.0 * r2 - 1.0));
-    col *= 1.0 + uColor.y * (2.0 * r - 1.0);
+    // (flattened: one even colour, the per-tuft variation mostly gone)
+    float vary = 1.0 - 0.8 * flatness;
+    col *= mix(vec3(1.0), r2 < 0.5 ? vec3(1.10, 1.04, 0.80) : vec3(0.88, 1.0, 1.10), uDryCol.w * abs(2.0 * r2 - 1.0) * vary);
+    col *= 1.0 + uColor.y * (2.0 * r - 1.0) * vary;
     col = mix(vec3(dot(col, vec3(0.299, 0.587, 0.114))), col, uColor.w);
     col = max(col, vec3(0.0)) * uColor.z * uMul.rgb;
     // Toward the edge of the grass: decayed, toward the dry colour and the
@@ -258,5 +289,6 @@ void main() {
     }
     uint first = 0u;
     for (uint b = 0u; b < list; ++b) first += uCap[b];
-    insts[first + slot] = Inst(vec4(base, sh), vec4(vec2(cos(yaw), sin(yaw)) * sw, push), vec4(col, petal));
+    // (how crushed, in steps of 1/255, over the petal's 0..4 in c.w)
+    insts[first + slot] = Inst(vec4(base, sh), vec4(vec2(cos(yaw), sin(yaw)) * sw, push), vec4(col, petal + 4.0 * floor(flatness * 255.0 + 0.5)));
 }

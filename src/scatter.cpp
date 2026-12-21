@@ -373,6 +373,11 @@ bool Scatter::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCoun
     ownMasks_ = masksFrom == nullptr;
     masks_ = ownMasks_ ? gpu.texture(kGrassRes, kGrassRes, SDL_GPU_TEXTUREFORMAT_R8G8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, layers) : masksFrom->masks_;
     gen_ = gpu.computePipeline("scatter.comp");
+    noCrush_ = gpu.texture(1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    if (noCrush_) {
+        const uint16_t zero[4] = {0, 0, 0, 0};
+        gpu.uploadTexture(noCrush_, zero, 1, 1, 8);
+    }
     insts_ = gpu.buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
                         (kind.caps[0] + kind.caps[1] + kind.caps[2]) * 48);
     args_ = gpu.buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_INDIRECT, kLods * sizeof(SDL_GPUIndexedIndirectDrawCommand));
@@ -391,6 +396,7 @@ void Scatter::shutdown() {
     SDL_GPUDevice* d = gpu_->device();
     if (masks_ && ownMasks_) SDL_ReleaseGPUTexture(d, masks_);
     masks_ = nullptr;
+    if (noCrush_) SDL_ReleaseGPUTexture(d, noCrush_), noCrush_ = nullptr;
     for (SDL_GPUBuffer* b : {insts_, args_, chunkBuf_, vb_, ib_})
         if (b) gpu_->releaseBuffer(b);
     if (gen_) SDL_ReleaseGPUComputePipeline(d, gen_);
@@ -628,6 +634,12 @@ void Scatter::plan(const std::vector<Node>& nodes, V2 cam, double camZ, const do
     planned_ = true;
 }
 
+void Scatter::setCrush(SDL_GPUTexture* tex, SDL_GPUSampler* sampler, const float params[4]) {
+    crush_ = tex, crushSampler_ = sampler;
+    for (int k = 0; k < 4; ++k) cu_.crush[k] = params[k];
+    if (!tex) cu_.crush[3] = 0;
+}
+
 void Scatter::generate(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* heights, SDL_GPUSampler* nearest, double time) {
     if (!planned_) return;
     cu_.cam[3] = (float)std::fmod(time, 3600.0);
@@ -640,8 +652,9 @@ void Scatter::generate(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* heights, SDL_G
     SDL_GPUStorageBufferReadWriteBinding rw[2] = {{insts_, false, 0, 0, 0}, {args_, false, 0, 0, 0}};
     SDL_GPUComputePass* cp = SDL_BeginGPUComputePass(cmd, nullptr, 0, rw, 2);
     SDL_BindGPUComputePipeline(cp, gen_);
-    SDL_GPUTextureSamplerBinding tb[2] = {{heights, nearest}, {masks_, nearest}};
-    SDL_BindGPUComputeSamplers(cp, 0, tb, 2);
+    if (!crush_) cu_.crush[3] = 0;
+    SDL_GPUTextureSamplerBinding tb[3] = {{heights, nearest}, {masks_, nearest}, {crush_ ? crush_ : noCrush_, crush_ ? crushSampler_ : nearest}};
+    SDL_BindGPUComputeSamplers(cp, 0, tb, 3);
     SDL_BindGPUComputeStorageBuffers(cp, 0, &chunkBuf_, 1);
     SDL_PushGPUComputeUniformData(cmd, 0, &cu_, sizeof(cu_));
     SDL_DispatchGPUCompute(cp, maxGroups_, (uint32_t)chunks_.size(), 1);

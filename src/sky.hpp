@@ -65,6 +65,9 @@ public:
     // sun, the light and, if they moved, the table.
     void update(double dt, double camZ, double windDirRad);
     const float* sun() const { return sun_; }       // toward the sun (unit)
+    // Toward what lights the scene (unit): the sun, and once it's set the moon
+    // (opposite it, well up; light().sunCol then the moon's: dim and cool, no shadows: the sun's maps are off).
+    const float* lightDir() const { return lightDir_; }
     // The sun's disc as drawn (linear, the scene's units: sky.frag): its lens flare (post.cpp).
     void sunDisc(float rgb[3]) const;
     const float* fog() const { return fogAway_; }   // the fog colour away from the sun
@@ -127,6 +130,7 @@ private:
     SDL_GPUSampler *lutSampler_ = nullptr, *noiseSampler_ = nullptr;
     std::vector<float> trans_;  // transmittance to the top: height x cos zenith x rgb
     std::vector<float> table_;  // the sky's radiance (as uploaded)
+    float lightDir_[3] = {0.45f, 0.35f, 0.82f};
     float sun_[3] = {0.45f, 0.35f, 0.82f}, fogAway_[3] = {0.40f, 0.56f, 0.75f};  // (linear)
     SkyLight light_{};
     double sunRad_[3] = {0, 0, 0}, ambRad_[3] = {0, 0, 0};  // for the clouds: the sun's and the sky's radiance

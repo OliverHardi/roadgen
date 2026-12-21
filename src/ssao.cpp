@@ -89,7 +89,10 @@ bool Ssao::render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* color, SDL_GPUTextu
     u.more[0] = f.jitter[0], u.more[1] = f.jitter[1], u.more[2] = (float)std::clamp(p.samples, 1, 16);
     std::memcpy(u.prevViewProj, primed_ ? prevViewProj_ : f.viewProj, sizeof u.prevViewProj);
     for (int k = 0; k < 3; ++k) u.delta[k] = primed_ ? (float)(cam[k] - prevCam_[k]) : 0.0f;
-    u.delta[3] = primed_ ? std::clamp(p.history, 0.0f, 0.97f) : 0.0f;
+    // (With TAA on, it blends the frames too: kept here as well, what darkened a point lingers after it's
+    // gone, a car's trail; so less here, TAA smooths the rest.)
+    const float keep = f.taa ? std::min(p.history, p.historyTaa) : p.history;
+    u.delta[3] = primed_ ? std::clamp(keep, 0.0f, 0.97f) : 0.0f;
     const int next = 1 - cur_;
     {
         SDL_GPUColorTargetInfo ct{};
@@ -130,6 +133,7 @@ void Ssao::ui() {
     ImGui::SliderFloat("distance (m)", &p.distance, 20.0f, 600.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
     ImGui::SliderInt("samples", &p.samples, 1, 16);
     ImGui::SliderFloat("history", &p.history, 0.0f, 0.97f, "%.2f");
+    ImGui::SliderFloat("history with TAA", &p.historyTaa, 0.0f, 0.97f, "%.2f");
     ImGui::PopID();
 }
 
@@ -140,7 +144,8 @@ bool Ssao::set(const std::string& spec) {
                     {"strength", &p.strength, nullptr, nullptr},
                     {"distance", &p.distance, nullptr, nullptr},
                     {"samples", nullptr, nullptr, &p.samples},
-                    {"history", &p.history, nullptr, nullptr}};
+                    {"history", &p.history, nullptr, nullptr},
+                    {"history-taa", &p.historyTaa, nullptr, nullptr}};
     std::stringstream ss(spec);
     std::string kv;
     bool ok = true;

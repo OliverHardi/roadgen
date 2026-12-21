@@ -481,6 +481,12 @@ void Sky::update(double dt, double camZ, double windDirRad) {
     const double sl = std::sqrt(sd[0] * sd[0] + sd[1] * sd[1] + sd[2] * sd[2]);
     for (double& c : sd) c /= sl;
     for (int k = 0; k < 3; ++k) sun_[k] = (float)sd[k];
+    {  // the moon: across the sky from the sun, 40 degrees up (the light's way once the sun's under: its own light ~0 by then)
+        const double h = std::hypot(sd[0], sd[1]), ax = h > 1e-6 ? -sd[0] / h : 0.0, ay = h > 1e-6 ? -sd[1] / h : 1.0;
+        const double c = std::cos(40 * kPi / 180), s = std::sin(40 * kPi / 180);
+        const bool moon = sd[2] < -0.01;
+        lightDir_[0] = moon ? (float)(ax * c) : sun_[0], lightDir_[1] = moon ? (float)(ay * c) : sun_[1], lightDir_[2] = moon ? (float)s : sun_[2];
+    }
     if (p.haze != lastHaze_) transmittanceTable(), lastHaze_ = p.haze, lastH_ = -1e9;
     const double moved = sd[0] * lastSun_[0] + sd[1] * lastSun_[1] + sd[2] * lastSun_[2];
     const double camH = std::max(0.0, camZ);
@@ -515,6 +521,13 @@ void Sky::update(double dt, double camZ, double windDirRad) {
             ambRad_[k] = mean[k] / std::max(1e-9, w);
             light_.sunCol[k] = (float)std::pow(std::max(0.0, ts[k] * up / refTrans_[k]), 1 / 2.2);
             light_.ambCol[k] = (float)std::max(std::pow(std::max(0.0, irr[k] / refIrr_[k]), 1 / 2.2), k == 2 ? 0.11 : 0.07);
+        }
+        // Moonlight, as the sun goes (display values, as the sun's): a little from the moon's way, a little all round, cool.
+        const double night = std::clamp((-0.01 - sd[2]) / 0.12, 0.0, 1.0);
+        const double moonSun[3] = {0.105, 0.13, 0.19}, moonAmb[3] = {0.085, 0.105, 0.16};
+        for (int k = 0; k < 3; ++k) {
+            if (sd[2] < -0.01) light_.sunCol[k] = (float)(moonSun[k] * night);
+            light_.ambCol[k] = std::max(light_.ambCol[k], (float)(moonAmb[k] * night));
         }
     }
     // Fog colours: the sky 2 degrees up, away from the sun, toward it and

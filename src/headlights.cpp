@@ -17,19 +17,29 @@ constexpr double kNear = 0.1;
 double dot3(const double a[3], const double b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 }  // namespace
 
-void Headlights::update(double yaw, bool sunMaps, double sunZ) {
+void Headlights::update(double yaw, bool sunMaps, double sunZ, double on) {
     const double t = std::clamp(sunZ / 0.08, 0.0, 1.0);
-    fade_ = (float)(1.0 - t * t * (3.0 - 2.0 * t));
+    nightFade_ = (float)(1.0 - t * t * (3.0 - 2.0 * t));
+    fade_ = std::max(nightFade_, (float)std::clamp(on, 0.0, 1.0));
     lit_ = p.on && p.intensity > 0.0f && fade_ > 0.0f;
     shadowed_ = lit_ && p.shadows && !sunMaps;
-    // The beam's axes: ahead (level, along the heading), right, up.
-    f_[0] = std::cos(yaw), f_[1] = std::sin(yaw), f_[2] = 0;
-    r_[0] = std::sin(yaw), r_[1] = -std::cos(yaw), r_[2] = 0;
-    u_[0] = 0, u_[1] = 0, u_[2] = 1;
-    for (int k = 0; k < kLamps; ++k) {
-        const double side = (k == 0 ? -0.5 : 0.5) * p.spacing;
-        for (int q = 0; q < 3; ++q) pos_[k][q] = f_[q] * p.ahead + r_[q] * side;
-        pos_[k][2] -= p.below;
+    // The beam's axes: ahead (level, along the heading; carried: the car's way), right, up.
+    if (carried_) {
+        for (int q = 0; q < 3; ++q) f_[q] = carFwd_[q];
+        const double h = std::hypot(f_[0], f_[1]);
+        r_[0] = h > 1e-6 ? f_[1] / h : 0.0, r_[1] = h > 1e-6 ? -f_[0] / h : -1.0, r_[2] = 0;  // (level: f x up)
+        u_[0] = r_[1] * f_[2] - r_[2] * f_[1], u_[1] = r_[2] * f_[0] - r_[0] * f_[2], u_[2] = r_[0] * f_[1] - r_[1] * f_[0];
+        for (int k = 0; k < kLamps; ++k)
+            for (int q = 0; q < 3; ++q) pos_[k][q] = carPos_[k][q];
+    } else {
+        f_[0] = std::cos(yaw), f_[1] = std::sin(yaw), f_[2] = 0;
+        r_[0] = std::sin(yaw), r_[1] = -std::cos(yaw), r_[2] = 0;
+        u_[0] = 0, u_[1] = 0, u_[2] = 1;
+        for (int k = 0; k < kLamps; ++k) {
+            const double side = (k == 0 ? -0.5 : 0.5) * p.spacing;
+            for (int q = 0; q < 3; ++q) pos_[k][q] = f_[q] * p.ahead + r_[q] * side;
+            pos_[k][2] -= p.below;
+        }
     }
     // The maps' view: as wide as the beam has light (2.4 of its half-widths),
     // from well under it (the road near the bonnet) to just over its raised edge.
@@ -55,6 +65,14 @@ void Headlights::update(double yaw, bool sunMaps, double sunZ) {
         for (int cc = 0; cc < 4; ++cc)
             for (int rr = 0; rr < 4; ++rr) m_[k][cc * 4 + rr] = (float)M[rr][cc];
     }
+}
+
+void Headlights::carry(const double lamps[kLamps][3], const double fwd[3]) {
+    carried_ = true;
+    for (int k = 0; k < kLamps; ++k)
+        for (int q = 0; q < 3; ++q) carPos_[k][q] = lamps[k][q];
+    const double l = std::sqrt(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
+    for (int q = 0; q < 3; ++q) carFwd_[q] = l > 1e-9 ? fwd[q] / l : (q == 0 ? 1.0 : 0.0);
 }
 
 bool Headlights::overlaps(double x0, double y0, double z0, double x1, double y1, double z1) const {
@@ -114,6 +132,13 @@ void Headlights::fill(U& u) const {
     const double texel = std::max((x1_ - x0_) / w_, (y1_ - y0_) / h_);
     u.beam[3] = (float)(1.5 * texel * std::max(0.0f, p.bias));
     u.map[0] = (float)w_ / kRes, u.map[1] = (float)h_ / kRes, u.map[2] = std::max(0.0f, p.softness) / kRes, u.map[3] = 0;
+    std::memcpy(u.othPos, othPos_, sizeof othPos_);
+    std::memcpy(u.othDir, othDir_, sizeof othDir_);
+}
+
+void Headlights::others(const float pos[][4], const float dir[][4], int n) {
+    std::memset(othPos_, 0, sizeof othPos_);
+    for (int i = 0; i < std::min(n, kOthers); ++i) std::memcpy(othPos_[i], pos[i], 16), std::memcpy(othDir_[i], dir[i], 16);
 }
 
 void Headlights::ui() {

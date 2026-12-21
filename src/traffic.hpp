@@ -46,10 +46,11 @@
 
 namespace rg {
 
-// The kinds of car, at real sizes (m): a body from its sill to its
-// beltline the whole length, a cabin over it from cabinFront back to
-// cabinRear (x along the car from its middle), the wheels on two axles.
-// (A pickup's cabin is its cab; behind it, its bed.)
+// The kinds of car: the models (assets/cars, carmodel.hpp), at real sizes
+// (m): a body from its sill to its beltline the whole length, a cabin over
+// it from cabinFront back to cabinRear (x along the car from its middle),
+// the wheels on two axles. The sizes here stand in till the models are read
+// (View3D::buildTrafficMesh: measured from each).
 struct CarKind {
     const char* name;
     float len, width, height;      // overall
@@ -58,15 +59,19 @@ struct CarKind {
     float frontAxle, rearAxle, track, wheelR;
     float share;                   // of the cars spawned
 };
-inline constexpr CarKind kCarKinds[] = {
-    // hatchback (a Golf-sized one): 4.28 x 1.79 x 1.46, 2.63 wheelbase
-    {"hatchback", 4.28f, 1.79f, 1.46f, 0.17f, 0.90f, 0.72f, -1.95f, 0.10f, 1.32f, -1.31f, 1.54f, 0.31f, 0.30f},
-    // sedan (Camry-sized): 4.88 x 1.84 x 1.44, 2.82 wheelbase
-    {"sedan", 4.88f, 1.84f, 1.44f, 0.16f, 0.90f, 0.80f, -1.45f, 0.10f, 1.47f, -1.35f, 1.58f, 0.33f, 0.35f},
-    // crossover SUV (RAV4-sized): 4.60 x 1.86 x 1.69, 2.69 wheelbase
-    {"suv", 4.60f, 1.86f, 1.69f, 0.22f, 1.05f, 0.80f, -2.05f, 0.08f, 1.38f, -1.31f, 1.60f, 0.36f, 0.25f},
-    // full-size pickup (F-150 crew cab): 5.89 x 2.03 x 1.96, 3.68 wheelbase
-    {"pickup", 5.89f, 2.03f, 1.96f, 0.30f, 1.25f, 1.30f, -0.95f, 0.10f, 1.95f, -1.73f, 1.72f, 0.40f, 0.10f},
+inline CarKind kCarKinds[] = {
+    {"armor", 5.00f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.45f, -1.45f, 1.58f, 0.33f, 0.04f},
+    {"coupe", 4.60f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.33f, -1.33f, 1.58f, 0.33f, 0.12f},
+    {"fenyr", 4.50f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.30f, -1.30f, 1.58f, 0.33f, 0.08f},
+    {"ghini", 4.50f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.30f, -1.30f, 1.58f, 0.33f, 0.08f},
+    {"italia", 4.55f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.32f, -1.32f, 1.58f, 0.33f, 0.08f},
+    {"jeep", 4.30f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.25f, -1.25f, 1.58f, 0.33f, 0.10f},
+    {"kamaro", 4.80f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.39f, -1.39f, 1.58f, 0.33f, 0.10f},
+    {"lamb", 4.60f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.33f, -1.33f, 1.58f, 0.33f, 0.06f},
+    {"mobil", 4.70f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.36f, -1.36f, 1.58f, 0.33f, 0.12f},
+    {"police", 5.00f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.45f, -1.45f, 1.58f, 0.33f, 0.04f},
+    {"rally", 4.10f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.19f, -1.19f, 1.58f, 0.33f, 0.06f},
+    {"van", 5.10f, 1.85f, 1.45f, 0.17f, 0.90f, 0.75f, -1.40f, 0.10f, 1.48f, -1.48f, 1.58f, 0.33f, 0.12f},
 };
 inline constexpr int kCarKindCount = (int)(sizeof(kCarKinds) / sizeof(kCarKinds[0]));
 
@@ -76,6 +81,10 @@ struct RouteStep {
     int lane = -1, link = -1;
     bool operator==(const RouteStep& o) const { return lane == o.lane && link == o.link; }
 };
+
+// Something on the road that isn't a lane's car: the driven car, a wreck.
+// Its middle (on the ground), heading, speed along it, size.
+struct TrafficObstacle { double x, y, z, yaw, v, len, width; };
 
 struct TrafficCar {
     uint32_t id = 0;
@@ -103,9 +112,12 @@ struct TrafficCar {
     int waitLane = -1;        // ... the stop line it has stopped at (the path past it)
     double arrived = -1;      // ... since when (clock)
     // Its pose now (drawn), and the last frame's (motion vectors).
-    double x = 0, y = 0, z = 0, yaw = 0, pitch = 0;
-    double px = 0, py = 0, pz = 0, pyaw = 0;
+    double x = 0, y = 0, z = 0, yaw = 0, pitch = 0, roll = 0;
+    double px = 0, py = 0, pz = 0, pyaw = 0, ppitch = 0, proll = 0;
     bool posed = false;
+    // The nearest obstacle ahead on its lane (last step): the gap to it, its speed.
+    double blockGap = 1e9, blockV = 0;
+    double pause = 0;         // s it stays stopped (bumped by the driven car), then drives on
 };
 
 class Traffic {
@@ -116,6 +128,10 @@ public:
     // IDM: desired time gap (s), minimum gap (m), acceleration and comfortable braking (m/s^2).
     double T = 1.4, s0 = 2.0, accel = 1.6, brake = 2.2;
     SignalParams signals;     // (the lamps': set before update)
+    // The driven car and wrecks (set before update): cars brake for them on
+    // the lanes they're on, change lanes round them when they're stopped
+    // (if there's a lane beside with a gap), else wait.
+    std::vector<TrafficObstacle> obstacles;
 
     // The graph was built again: lanes by their ends; cars on lanes gone go.
     void remap(const LaneGraph& g);
@@ -123,6 +139,8 @@ public:
     // the clock then (the signals' cycle time, timeShift included).
     void update(const LaneGraph& g, V2 focus, double dt, double now);
     const std::vector<TrafficCar>& cars() const { return cars_; }
+    void remove(uint32_t id);  // (a car gone to the physics: a wreck)
+    void bump(uint32_t id, double pause);  // (knocked: it stops, for `pause` s at least, then drives on)
     // How it went (RG_TRAFFIC): checks since the start.
     // overlaps: two cars on a lane overlapping (joins: the two came onto it from different lanes in the last 10 s; those aren't yet sorted out).
     // Junctions: entries uncommitted (a car that couldn't stop at its line), on red, past a stop sign without stopping;
@@ -135,6 +153,8 @@ public:
         size_t lcChoice = 0, lcNeed = 0, letIn = 0, gaveUp = 0, lcOverlaps = 0;
         size_t poseJumps = 0;
         size_t uturns = 0;  // turned round at a dead end  // cars drawn moving or turning further in a frame than they could
+        size_t around = 0;  // lane changes round a stopped obstacle
+        size_t obsHits = 0;  // steps with a car overlapping an obstacle (along a lane it's on)
     };
     const Stats& stats() const { return st_; }
     static uint64_t laneKey(const LanePath& L);
@@ -166,6 +186,12 @@ private:
     // A gap on lane T at sT for car c? (bsafe: the most either follower or c may have to brake.)
     bool gapOn(const LaneGraph& g, const TrafficCar& c, int T, double sT, double bsafe, double* gain = nullptr) const;
     void changeLane(const LaneGraph& g, TrafficCar& c, const LanePath::Beside& b);
+    // Obstacles on lanes (each update): where along the lane, half its length along it, its speed along it.
+    struct ObsOn { double s, half, v; };
+    std::vector<std::vector<ObsOn>> obsOn_;
+    std::vector<int> obsLanes_;  // (the lanes with any)
+    void placeObstacles(const LaneGraph& g);
+    bool obstacleNear(int lane, double s0, double s1) const;
     std::vector<std::vector<std::pair<int, double>>> ghosts_;  // per lane: cars leaving it mid-change (index, s along it)
     uint64_t steps_ = 0;
     std::vector<TrafficCar> cars_;

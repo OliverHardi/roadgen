@@ -35,6 +35,8 @@
 #include "ssao.hpp"
 #include "windlines.hpp"
 #include "sky.hpp"
+#include "crush.hpp"
+#include "carmodel.hpp"
 #include "trees.hpp"
 #include "intersections.hpp"
 #include "physics.hpp"
@@ -101,6 +103,9 @@ public:
     // paths yellow, roundabouts orange, splits and merges magenta, loose ends
     // red posts (--lanes, RG_LANES; RG_LANES also prints its checks).
     bool showLanes = std::getenv("RG_LANES") != nullptr;
+    std::string carName = "coupe";
+    bool carReflections = true;  // (its materials' reflections: carrefl.frag)  // the driven car's model (assets/cars/<name>.glb; --car); none or "box": the placeholder boxes
+    bool laneArrows = true;  // turn arrows on the lanes coming up to junctions (needs the lane graph)
     // The collision world (static: the ground and paved surfaces, things by
     // the roads) in cells round the camera, made on the workers. RG_PHYS:
     // checked once it's in (raycasts and dropped boxes against the roads'
@@ -239,6 +244,10 @@ private:
     // the tunnel, roof height, half width.
     struct Portal { V2 c, dir; double roof, hw, rise, wall, grade, bank; };  // roof: the crown; grade into the tunnel, bank: rise per m to its left
     std::vector<Portal> portals_;
+    // How far into a tunnel a point is (0 outside, at a mouth; 1 well in): under the hill (the raw ground over it),
+    // past the nearest mouth as road.frag's tunnelIn has it.
+    double tunnelDepth(double x, double y, double z) const;
+    float carTunnel_ = 0.0f;  // (the driven car's, eased)
     uint64_t stampSerial_ = 0, lastPlan_ = 0;
     struct TileResult { uint64_t gen; TileKey key; std::vector<float> h, forest, water, flow; float zmin, zmax; bool wet; std::vector<uint8_t> grass, canopy, cover; std::vector<uint16_t> slope; };
     struct NodeDraw { TileKey key; int layer; double ox, oy, size; int level; int quadrant; bool wet; };  // quadrant -1 = whole
@@ -348,17 +357,33 @@ private:
     uint64_t lanesSig_ = 0, lanesBuilt_ = 0;
     V2 lanesAt_{1e30, 1e30};
     Mesh lanesMesh_, solidsMesh_, carMesh_;
+    // Turn arrows painted on the lanes coming up to junctions (from the lane
+    // graph's turns), round the camera; rebuilt as the lanes or it move.
+    Mesh arrowsMesh_;
+    V2 arrowsAt_{1e30, 1e30};
+    void buildArrowsMesh();
     // Motion vectors of what moves on its own (the car), for TAA: each
     // vertex now (from the camera now) and last frame (from the camera
     // then), drawn into motion_ (renderMotion).
     SDL_GPUGraphicsPipeline* motionPipe_ = nullptr;
-    // Traffic: one car mesh, an instance a car (TrafficInst), drawn by traffic.vert.
-    struct TrafficInst { float cur[4], prev[4], paint[4]; };
+    // Traffic: its kinds' models in one mesh (near and far versions), an instance a car (TrafficInst), drawn by trafficmodel.vert.
+    struct TrafficInst { float cur[4], prev[4], paint[4], tilt[4]; };  // tilt: roll, last frame's roll, pitch
+    // The traffic cars near the driven car as physics bodies (by car id),
+    // and the wrecks (cars it hit: free bodies, obstacles to the traffic).
+    std::unordered_map<uint32_t, int> trafficBodies_;
+    struct Wreck { int body; uint8_t kind; uint32_t paint; double x, y, z, yaw, pitch, roll, px, py, pz, pyaw, ppitch, proll; };
+    std::vector<Wreck> wrecks_;
+    // Crushed grass (crush.hpp): this frame's footprints (the driven car's
+    // wheels and body where it's on the ground, traffic's wheels, wrecks).
+    Crush crush_;
+    void crushPrints(const std::vector<std::array<PhysVec, 8>>& carBoxes);
+    void syncTrafficBodies();
     SDL_GPUGraphicsPipeline *trafficPipe_ = nullptr, *trafficShadowPipe_ = nullptr, *trafficMotionPipe_ = nullptr;
     SDL_GPUBuffer *trafficMeshVb_ = nullptr, *trafficInstVb_ = nullptr;
     uint32_t trafficMeshVerts_ = 0, trafficInstCap_ = 0, trafficCount_ = 0;
-    uint32_t trafficKindFirst_[kCarKindCount] = {}, trafficKindVerts_[kCarKindCount] = {};  // (each kind's vertices in the mesh)
-    uint32_t trafficKindStart_[kCarKindCount] = {}, trafficKindCount_[kCarKindCount] = {};  // (its instances)
+    uint32_t trafficKindFirst_[kCarKindCount][2] = {}, trafficKindVerts_[kCarKindCount][2] = {};  // (each kind's vertices in the mesh: near, far)
+    uint32_t trafficKindStart_[kCarKindCount * 2] = {}, trafficKindCount_[kCarKindCount * 2] = {};  // (its instances, by kind and near / far)
+    float trafficLamp_[kCarKindCount][2] = {};  // (each kind's headlights: how far ahead of its middle, how high)
     void buildTrafficMesh();
     bool trafficWarmed_ = false;
     uint64_t lanesWant_ = 0;  // (the roads' signature now: lanesSig_ is the built graph's)
@@ -368,6 +393,18 @@ private:
     SDL_GPUBuffer* motionVb_ = nullptr;
     uint32_t motionCount_ = 0;
     std::vector<std::array<PhysVec, 8>> lastCarBoxes_;
+    // The driven car's model (carmodel.hpp): loaded with the physics (its
+    // build theirs), its parts' poses this frame and last (motion).
+    CarModel carModel_;
+    bool carModelOk_ = false;
+    SDL_GPUBuffer* carModelVb_ = nullptr;
+    SDL_GPUGraphicsPipeline *carModelPipe_ = nullptr, *carModelShadowPipe_ = nullptr, *carModelMotionPipe_ = nullptr, *carReflPipe_ = nullptr;
+    PartPose carPose_[5]{}, lastCarPose_[5]{};
+    bool carPosed_ = false, lastCarPosed_ = false, castingHeadlights_ = false;
+    double carPoseCam_[3]{};
+    struct CarPartsU { float cur[5][16], prev[5][16], info[4]; };
+    void carPartsU(CarPartsU& u, bool shadow) const;
+    void drawCarModel(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* pipe, bool shadow);
     double lastCam_[3] = {0, 0, 0};
     float lastFlat_[16] = {};
     bool haveLast_ = false;  // (solidsMesh_: RG_SOLIDS, the collision boxes, red)

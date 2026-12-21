@@ -123,8 +123,23 @@ IxEdge makeEdge(std::vector<V2> outer, double sh0, double sh1, V2 in0, V2 in1) {
 
 }  // namespace
 
-Intersection buildIntersection(const Params& /*P*/, V2 pos, double z, IxFamily family, IxControl control,
+Intersection buildIntersection(const Params& P, V2 pos, double z, IxFamily family, IxControl control,
                                float ringRadius, float ringWidth, std::vector<IxLegInput> in) {
+    // A big junction (a leg with signalLanes through lanes or more one way,
+    // there): signals, not stop signs (an all-way stop there jams).
+    if (control == kCtlStop && (family == kIxTee || family == kIxCross)) {
+        int most = 0;
+        for (const IxLegInput& l : in) {
+            if (!l.road) continue;
+            const double st = std::clamp(l.station, 0.0, l.road->align.length);
+            for (int sd = 0; sd < 2; ++sd) {
+                int k = 0;
+                for (const Lane& ln : l.road->xs.side[sd]) k += ln.kind == LaneKind::Driving && ln.at(st) > 1.0f;
+                most = std::max(most, k);
+            }
+        }
+        if (most >= P.signalLanes) control = kCtlSignals;
+    }
     Intersection ix;
     ix.pos = pos;
     ix.z = z;

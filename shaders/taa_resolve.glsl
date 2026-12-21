@@ -1,6 +1,5 @@
 // Temporal anti-aliasing's resolve, and upscale (taa.hpp), for taa.frag
-// and post_tone.frag:TAA (which defines TAA_SCENE, TAA_DIST, TAA_HIST,
-// TAA_MOTION, TAA_UBO: its bindings): at the window's size, this frame (drawn smaller,
+// (which defines TAA_SCENE, TAA_DIST, TAA_HIST, TAA_MOTION, TAA_UBO: its bindings): at the window's size, this frame (drawn smaller,
 // with a sub-pixel offset) blended with the frames before, reprojected by
 // the camera's motion and the opaque pass's distances, clipped to this
 // frame's colours round the pixel. Fifteen looks: five of this frame (a
@@ -9,6 +8,7 @@
 layout(set = 2, binding = TAA_SCENE) uniform sampler2D uScene;  // this frame (linear), the render size
 layout(set = 2, binding = TAA_DIST) uniform sampler2D uDist;   // its distances (m; the sky 65000)
 layout(set = 2, binding = TAA_HIST) uniform sampler2D uHist;   // the frames before (linear), the window's size
+layout(set = 2, binding = TAA_PREVDIST) uniform sampler2D uPrevDist;  // last frame's distances (m), the window's size (what the history saw)
 layout(set = 2, binding = TAA_MOTION) uniform sampler2D uMotion;  // things moving on their own: where they were (uv, from now; a: there's one), the render size
 layout(set = 3, binding = TAA_UBO) uniform TaaU {
     vec4 uF, uR, uU;   // the camera: forward, right / fx, up / fy; uF.w, uR.w: this frame's offset (NDC)
@@ -44,7 +44,8 @@ vec3 clipBox(vec3 h, vec3 lo, vec3 hi) {
     return m > 1.0 ? c + v / m : h;
 }
 
-vec3 taaResolve(vec2 ndc) {
+// distOut: this pixel's distance, for the next frame's (uPrevDist).
+vec3 taaResolve(vec2 ndc, out float distOut) {
     vec2 uvOut = vec2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
     // This frame's samples, without the offset, sit at i + 0.5 - j (render pixels); the nearest to this window pixel.
     vec2 jpx = vec2(uF.w, -uR.w) * 0.5 * uSize.xy;
@@ -69,6 +70,7 @@ vec3 taaResolve(vec2 ndc) {
     if (gd.z < near) near = gd.z, nearOff = ivec2(g0) + ivec2(1, 0) - i;
     if (gd.x < near) near = gd.x, nearOff = ivec2(g0) + ivec2(0, 1) - i;
     if (gd.y < near) near = gd.y, nearOff = ivec2(g0) + ivec2(1, 1) - i;
+    distOut = near;
     m1 /= 5.0, m2 /= 5.0;
     vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
     vec3 lo = m1 - uP.y * sigma, hi = m1 + uP.y * sigma;
@@ -83,19 +85,27 @@ vec3 taaResolve(vec2 ndc) {
     vec4 c = uPrevVP * vec4(d * near + uDelta.xyz, 1.0);
     vec2 uvPrev = vec2(0.5 + 0.5 * c.x / c.w, 0.5 - 0.5 * c.y / c.w);
     vec2 uv = uvOut + (uvPrev - uvN);
-    bool behind = c.w <= 0.1;
+    bool behind = c.w <= 0.1, own = false;
+    float keep = uP.x;
     // ... unless it moved on its own: its own motion.
     if (uP.z > 0.5) {
         vec4 mv = texelFetch(uMotion, clamp(i + nearOff, ivec2(0), lim), 0);
-        if (mv.a > 0.5) uv = uvOut + mv.xy, behind = false;
+        if (mv.a > 0.5) uv = uvOut + mv.xy, behind = false, own = true;
     }
     if (behind || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return smooth_;
+    // Uncovered (something nearer stood there last frame, a car that's moved on): the history there is of that, not this.
+    // (The farthest of the four round it: a still edge's jitter doesn't count.)
+    if (!own) {
+        vec4 pd = textureGather(uPrevDist, uv, 0);
+        float was = max(max(pd.x, pd.y), max(pd.z, pd.w)), expect = length(d * near + uDelta.xyz);
+        if (was < expect * 0.96 - 0.3) return smooth_;
+    }
 
     vec3 h = fromYCoCg(clipBox(toYCoCg(history(uv)), lo, hi));
     // This frame's share: as much as its sample lands near this pixel's middle (in window pixels), weighted by brightness.
     vec2 dw = dpx * (uSize.zw / uSize.xy);
     float near_ = exp(-2.0 * dot(dw, dw));
-    float wc = (1.0 - uP.x) * near_ / (1.0 + taaLuma(cur));
-    float wh = uP.x / (1.0 + taaLuma(h));
+    float wc = (1.0 - keep) * near_ / (1.0 + taaLuma(cur));
+    float wh = keep / (1.0 + taaLuma(h));
     return (cur * wc + h * wh) / (wc + wh);
 }

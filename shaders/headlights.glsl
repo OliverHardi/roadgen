@@ -35,10 +35,13 @@ vec3 headlightAt(vec3 rel, vec3 nl, vec3 n, float wrap) {
         float dd = dot(d, d);
         if (z <= 0.05 || dd >= uHeadF.w * uHeadF.w) continue;
         float h = dot(d, R) / z, v = dot(d, U) / z;  // (the tangents across, up)
-        // The low beam: a sharp top edge, raised toward the kerb (right), a little spill over it;
+        // The low beam: a sharp top edge, raised toward the kerb (right), some spill over it (fading
+        // over a few degrees, then a little out to 20: signs overhead, reflectors still catch it);
         // brightest just under it ahead (the hot spot); falling off to the sides and toward the bonnet.
         float edge = -uHeadBeam.y + uHeadBeam.z * smoothstep(0.0, 0.25, h);
-        float top = mix(0.02, 1.0, 1.0 - smoothstep(edge - 0.006, edge + 0.006, v));
+        float over = max(v - edge, 0.0);
+        float spill = (0.04 + 0.12 * exp(-over / 0.045)) * (1.0 - smoothstep(0.12, 0.36, over));
+        float top = mix(spill, 1.0, 1.0 - smoothstep(edge - 0.006, edge + 0.006, v));
         float bottom = smoothstep(-0.47, -0.16, v);
         float sh = h / uHeadBeam.x, sv = (v - edge + 0.025) / 0.05;
         float pat = top * bottom * exp(-sh * sh) * (1.0 + 2.0 * exp(-6.0 * sh * sh - sv * sv));
@@ -49,7 +52,34 @@ vec3 headlightAt(vec3 rel, vec3 nl, vec3 n, float wrap) {
         if (uHeadCol.w > 0.5) a *= headShadow(i, rel, n, z);
         sum += a;
     }
+    // The nearest traffic's (one lamp a car, its front's middle; no shadows): a plainer low beam.
+    for (int i = 0; i < 6; ++i) {
+        float w = uOthPos[i].w;
+        if (w <= 0.0) continue;
+        vec3 d = rel - uOthPos[i].xyz, Fo = uOthDir[i].xyz;
+        float z = dot(d, Fo), dd = dot(d, d);
+        if (z <= 0.1 || dd >= 3600.0) continue;
+        vec3 Ro = normalize(vec3(Fo.y, -Fo.x, 0.0) + vec3(1e-5, 0.0, 0.0)), Uo = cross(Ro, Fo);
+        float h = dot(d, Ro) / z, v = dot(d, Uo) / z;
+        float over = max(v + 0.02, 0.0);
+        float top = mix((0.04 + 0.12 * exp(-over / 0.045)) * (1.0 - smoothstep(0.12, 0.36, over)), 1.0, 1.0 - smoothstep(-0.026, -0.014, v));
+        float sh = h / 0.5;
+        float pat = top * smoothstep(-0.47, -0.16, v) * exp(-sh * sh) * 1.6;
+        float dist = sqrt(dd);
+        float lam = max((dot(nl, -d / dist) + wrap) / (1.0 + wrap), 0.0);
+        sum += w * pat * lam / max(dd, 0.3) * (1.0 - smoothstep(40.0, 60.0, dist));
+    }
     return sum * uHeadCol.rgb;
+}
+// Retroreflective sheeting (signs): the light sent back the way it came, so
+// bright from near the lamps (the eye, at the origin, is: a wide cone, as the
+// chase camera's a few metres off them). A gain on headlightAt's.
+float headRetro(vec3 rel) {
+    if (uHeadR.w < 0.5) return 1.0;
+    vec3 e = normalize(-rel);
+    float g = 0.0;
+    for (int i = 0; i < 2; ++i) g += smoothstep(0.978, 0.9998, dot(e, normalize(uHeadPos[i].xyz - rel)));  // (12 degrees to 1)
+    return 1.0 + 6.0 * g;
 }
 // What of a pixel's light is the scene's own (lit, display values, as the
 // shaders have it) with the headlights' (hl, linear) on it: the share the

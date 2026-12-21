@@ -38,7 +38,7 @@ layout(location = 1) out vec2 fragDist;  // how far (m): the water's reflections
 
 // The sky's light (sky.cpp; 1 at the reference sun) and the fog toward the sun.
 layout(set = 3, binding = 1) uniform SkyU { vec4 uSunCol; vec4 uAmbCol; vec4 uFogSun; mat4 uShadowM[3]; vec4 uShadowTexel; vec4 uShadowOn; vec4 uCloudSh; vec4 uJit;
-                                       mat4 uHeadM[2]; vec4 uHeadPos[2]; vec4 uHeadF; vec4 uHeadR; vec4 uHeadCol; vec4 uHeadBeam; vec4 uHeadMap; };  // (the headlights: headlights.glsl)
+                                       mat4 uHeadM[2]; vec4 uHeadPos[2]; vec4 uHeadF; vec4 uHeadR; vec4 uHeadCol; vec4 uHeadBeam; vec4 uHeadMap; vec4 uOthPos[6]; vec4 uOthDir[6]; };  // (the headlights: headlights.glsl)
 // The sun's shadows (shadows.cpp: three cascades, camera-relative; texel
 // sizes (m) and the fade's start; on, out to (m), filter width (uv), strength).
 // The point is moved off its surface (along its normal and toward the sun) by

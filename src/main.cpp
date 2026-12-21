@@ -130,6 +130,7 @@ struct Options {
     std::string headlights;   // the headlights (--headlights intensity=45,range=400)
     std::string signals;      // the traffic signals (--signals intensity=30,time=12)
     bool lanes = false;       // draw the lane graph (--lanes)
+    std::string car;          // the driven car's model (--car <name>: assets/cars/<name>.glb; "box": the placeholder)
     std::string windLines;    // wind lines (--wind-lines count=40,testSpeed=30)
     int msaa = 1;             // samples a pixel (1, 2 or 4; TAA by default)
     std::string taa;          // temporal anti-aliasing (--taa on=1,history=0.9; --aa taa: on, one sample)
@@ -431,6 +432,7 @@ bool App::init(const Options& opt) {
     if (!opt_.headlights.empty()) v3_.headlights.set(opt_.headlights);
     if (!opt_.signals.empty()) setSignals(v3_.signals, opt_.signals);
     if (opt_.lanes) v3_.showLanes = true;
+    if (!opt_.car.empty()) v3_.carName = opt_.car;
     if (!opt_.windLines.empty()) v3_.windLines.set(opt_.windLines);
     if (!opt_.grass.empty()) v3_.grass.set(opt_.grass);
     if (!opt_.flowers.empty()) v3_.flowers.set(opt_.flowers);
@@ -3273,7 +3275,9 @@ void App::driveInput(double dt) {
             ph->placeCar(ground ? hit : p, ph->carYaw());
         }
     }
-    want /= 1.0 + std::abs(speed) / 25.0;  // (less lock at speed)
+    // (less lock at speed: up to 3x what the tyres can hold there, ~1.2 g
+    // round a 2.8 m wheelbase: angle ~ L a / v^2; full lock, 32 deg, below ~11 m/s)
+    want *= std::min(1.0, 3.0 * 2.8 * 12.0 / std::max(speed * speed, 1.0) / (32.0 * M_PI / 180.0));
     const double rate = (std::abs(want) > std::abs(steer_) ? 2.5 : 4.0) * dt;
     steer_ += std::clamp(want - steer_, -rate, rate);
     ph->driveCar(throttle, steer_, brake, hand);
@@ -4374,9 +4378,10 @@ void App::run() {
             SDL_SubmitGPUCommandBuffer(cmd);
             continue;
         }
-        // RG_DRIVE=seconds[,steer]: (shots) into the car where the camera is,
-        // full throttle (and that steering) for so long in 1/60 s steps, the
-        // camera following; then the shot.
+        // RG_DRIVE=seconds[,steer[,after]]: (shots) into the car where the
+        // camera is, full throttle (and that steering) for so long in 1/60 s
+        // steps, the camera following; then the shot (meanwhile: full
+        // throttle on, or after=0: braking to a stop and staying).
         if (static const char* drv = std::getenv("RG_DRIVE"); drv && !opt_.shot.empty() && view3d_ && (idle || driving_) && driveT_ >= 0) {
             const double T = std::atof(drv), st = std::strchr(drv, ',') ? std::atof(std::strchr(drv, ',') + 1) : 0.0;
             if (!driving_) enterCar(), driveT_ = 0;
@@ -4399,7 +4404,12 @@ void App::run() {
             continue;
         }
         if (std::getenv("RG_DRIVE") && driveT_ < 0 && driving_)  // (and it keeps going while the shot waits: the frames in it moving)
-            if (Physics* ph = v3_.physics(); ph && ph->hasCar()) ph->driveCar(1.0, 0, 0, 0), ph->step(1.0 / 60.0), driveChase(1.0 / 60.0);
+            if (Physics* ph = v3_.physics(); ph && ph->hasCar()) {
+                const char* drv = std::getenv("RG_DRIVE");
+                const char* c2 = std::strchr(drv, ',') ? std::strchr(std::strchr(drv, ',') + 1, ',') : nullptr;
+                const bool stay = c2 && std::atof(c2 + 1) == 0.0;
+                ph->driveCar(stay ? 0.0 : 1.0, 0, stay ? 1.0 : 0.0, 0), ph->step(1.0 / 60.0), driveChase(1.0 / 60.0);
+            }
         if (static const char* tw = std::getenv("RG_TRAFFIC"); tw && !opt_.shot.empty() && view3d_ && idle && !v3_.trafficWarmed()) {
             v3_.warmTraffic(std::atof(tw));
             SDL_SubmitGPUCommandBuffer(cmd);
@@ -5153,6 +5163,7 @@ int main(int argc, char** argv) {
         else if (a == "--headlights") opt.headlights = next();
         else if (a == "--signals") opt.signals = next();
         else if (a == "--lanes") opt.lanes = true;
+        else if (a == "--car") opt.car = next();
         else if (a == "--wind-lines") opt.windLines = next();
         else if (a == "--msaa") opt.msaa = std::atoi(next());
         else if (a == "--taa") opt.taa = next();

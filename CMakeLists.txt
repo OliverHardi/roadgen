@@ -63,6 +63,13 @@ target_link_libraries(imgui_lib PUBLIC SDL3::SDL3)
 FetchContent_Declare(stb URL https://github.com/nothings/stb/archive/21866938dc8288aec83f31bb02e655a0d3847cd7.tar.gz SOURCE_SUBDIR none)
 FetchContent_Declare(tinyexr URL https://github.com/syoyo/tinyexr/archive/refs/tags/v1.0.12.tar.gz SOURCE_SUBDIR none)
 FetchContent_MakeAvailable(stb tinyexr)
+# glTF (the cars' models, assets/cars/*.glb): cgltf, header-only (its
+# implementation in src/carmodel.cpp).
+FetchContent_Declare(cgltf URL https://github.com/jkuhlmann/cgltf/archive/refs/tags/v1.14.tar.gz SOURCE_SUBDIR none)
+FetchContent_MakeAvailable(cgltf)
+# Mesh simplification (the traffic's cars' far versions, carmodel.cpp): meshoptimizer (MIT).
+FetchContent_Declare(meshoptimizer URL https://github.com/zeux/meshoptimizer/archive/refs/tags/v0.24.tar.gz)
+FetchContent_MakeAvailable(meshoptimizer)
 
 # Jolt Physics (MIT): vehicles' collisions with the ground, roads and things
 # by them. Double precision: the world spans a couple of hundred km.
@@ -94,6 +101,8 @@ add_executable(roadgen
   src/poles.cpp
   src/signs.cpp
   src/scatter.cpp
+  src/crush.cpp
+  src/carmodel.cpp
   src/trees.cpp
   src/sky.cpp
   src/shadows.cpp
@@ -124,8 +133,8 @@ add_executable(roadgen
   src/intersections.cpp
   src/interchanges.cpp
   src/terrain_image.cpp)
-target_link_libraries(roadgen PRIVATE Jolt imgui_lib miniz_lib SDL3::SDL3 glslang glslang-default-resource-limits spirv-cross-msl spirv-cross-glsl spirv-cross-core)
-target_include_directories(roadgen PRIVATE ${glslang_SOURCE_DIR} ${stb_SOURCE_DIR} ${tinyexr_SOURCE_DIR})
+target_link_libraries(roadgen PRIVATE Jolt meshoptimizer imgui_lib miniz_lib SDL3::SDL3 glslang glslang-default-resource-limits spirv-cross-msl spirv-cross-glsl spirv-cross-core)
+target_include_directories(roadgen PRIVATE ${glslang_SOURCE_DIR} ${stb_SOURCE_DIR} ${tinyexr_SOURCE_DIR} ${cgltf_SOURCE_DIR})
 target_compile_definitions(roadgen PRIVATE RG_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders" RG_ASSET_DIR="${CMAKE_SOURCE_DIR}/assets")
 target_compile_options(roadgen PRIVATE -Wall -Wextra)
 

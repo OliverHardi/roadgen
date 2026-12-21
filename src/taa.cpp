@@ -14,6 +14,7 @@ namespace rg {
 
 namespace {
 constexpr SDL_GPUTextureFormat kFormat = SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT;  // (the history: half the bytes of RGBA16F)
+constexpr SDL_GPUTextureFormat kDistFormat = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;      // (what it saw: each pixel's distance; the scene's are half floats too)
 
 double halton(uint32_t i, uint32_t b) {
     double f = 1, r = 0;
@@ -27,16 +28,16 @@ bool Taa::init(Gpu& gpu) {
     SDL_GPUShader* v = gpu.shader("sky.vert");
     SDL_GPUShader* fs = gpu.shader("taa.frag");
     if (v && fs) {
-        SDL_GPUColorTargetDescription ct{};
-        ct.format = kFormat;
+        SDL_GPUColorTargetDescription ct[2]{};
+        ct[0].format = kFormat, ct[1].format = kDistFormat;
         SDL_GPUGraphicsPipelineCreateInfo pi{};
         pi.vertex_shader = v;
         pi.fragment_shader = fs;
         pi.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
         pi.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
         pi.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        pi.target_info.color_target_descriptions = &ct;
-        pi.target_info.num_color_targets = 1;
+        pi.target_info.color_target_descriptions = ct;
+        pi.target_info.num_color_targets = 2;
         pipe_ = SDL_CreateGPUGraphicsPipeline(gpu.device(), &pi);
         if (!pipe_) std::fprintf(stderr, "taa: %s\n", SDL_GetError());
     }
@@ -58,6 +59,8 @@ void Taa::shutdown() {
     if (pipe_) SDL_ReleaseGPUGraphicsPipeline(d, pipe_), pipe_ = nullptr;
     for (SDL_GPUTexture*& t : hist_)
         if (t) SDL_ReleaseGPUTexture(d, t), t = nullptr;
+    for (SDL_GPUTexture*& t : dist_)
+        if (t) SDL_ReleaseGPUTexture(d, t), t = nullptr;
     for (SDL_GPUSampler** s : {&linear_, &nearest_})
         if (*s) SDL_ReleaseGPUSampler(d, *s), *s = nullptr;
     gpu_ = nullptr;
@@ -77,13 +80,15 @@ bool Taa::prepare(SDL_GPUTexture* scene, SDL_GPUTexture* dist, uint32_t w, uint3
         return false;
     }
     if (ow != w_ || oh != h_ || !hist_[0]) {
-        for (SDL_GPUTexture*& t : hist_) {
-            if (t) SDL_ReleaseGPUTexture(gpu_->device(), t);
-            t = gpu_->texture(ow, oh, kFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        for (int k = 0; k < 2; ++k) {
+            if (hist_[k]) SDL_ReleaseGPUTexture(gpu_->device(), hist_[k]);
+            if (dist_[k]) SDL_ReleaseGPUTexture(gpu_->device(), dist_[k]);
+            hist_[k] = gpu_->texture(ow, oh, kFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+            dist_[k] = gpu_->texture(ow, oh, kDistFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
         }
         w_ = ow, h_ = oh;
         primed_ = false;
-        if (!hist_[0] || !hist_[1]) return false;
+        if (!hist_[0] || !hist_[1] || !dist_[0] || !dist_[1]) return false;
     }
     U& u = u_;
     u = U{};
@@ -110,14 +115,17 @@ SDL_GPUTexture* Taa::resolve(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* scene, S
                              uint32_t oh, const Frame& f, SDL_GPUTexture* motion) {
     if (!prepare(scene, dist, w, h, ow, oh, f)) return scene;
     u_.params[2] = motion ? 1.0f : 0.0f;
-    SDL_GPUColorTargetInfo ct{};
-    ct.texture = target();
-    ct.load_op = SDL_GPU_LOADOP_DONT_CARE;
-    ct.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass* rp = SDL_BeginGPURenderPass(cmd, &ct, 1, nullptr);
+    SDL_GPUColorTargetInfo ct[2]{};
+    ct[0].texture = target(), ct[1].texture = dist_[1 - cur_];
+    for (SDL_GPUColorTargetInfo& c : ct) c.load_op = SDL_GPU_LOADOP_DONT_CARE, c.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass* rp = SDL_BeginGPURenderPass(cmd, ct, 2, nullptr);
     SDL_BindGPUGraphicsPipeline(rp, pipe_);
-    const SDL_GPUTextureSamplerBinding tb[4] = {{scene, linear_}, {dist, nearest_}, history(), {motion ? motion : dist, nearest_}};  // (scene: fetched, or bilinear where there's no history)
-    SDL_BindGPUFragmentSamplers(rp, 0, tb, 4);
+    const SDL_GPUTextureSamplerBinding tb[5] = {{scene, linear_},
+                                                {dist, nearest_},
+                                                history(),
+                                                {motion ? motion : dist, nearest_},
+                                                {dist_[cur_], nearest_}};  // (scene: fetched, or bilinear where there's no history)
+    SDL_BindGPUFragmentSamplers(rp, 0, tb, 5);
     SDL_PushGPUFragmentUniformData(cmd, 0, &u_, sizeof u_);
     SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
     SDL_EndGPURenderPass(rp);

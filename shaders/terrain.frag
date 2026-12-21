@@ -62,9 +62,14 @@ Scale groundScale(float dist) {
 }
 // Value noise and the grass cover's broken-up edge, as scatter.comp has
 // them (so the tufts grow where the ground is grass).
+// (an integer hash, not fract(sin()): far cheaper, and the same on every GPU; -1..1)
 float hash(vec2 c, float period) {
-    c = mod(c, period);
-    return fract(sin(dot(c, vec2(127.1, 311.7))) * 43758.5453) * 2.0 - 1.0;
+    uvec2 u = uvec2(mod(c, period));
+    uint h = u.x * 1597334673u ^ u.y * 3812015801u;
+    h = (h ^ (h >> 16)) * 0x7feb352du;
+    h = (h ^ (h >> 15)) * 0x846ca68bu;
+    h ^= h >> 16;
+    return float(h >> 8) * (2.0 / 16777215.0) - 1.0;
 }
 float vnoise(vec2 p, float cell) {
     vec2 q = p / cell, c = floor(q), f = q - c;
@@ -97,7 +102,7 @@ vec4 groundSample(sampler2D t, Scale sc, vec2 offset) {
 
 // The sky's light (sky.cpp; 1 at the reference sun) and the fog toward the sun.
 layout(set = 3, binding = 1) uniform SkyU { vec4 uSunCol; vec4 uAmbCol; vec4 uFogSun; mat4 uShadowM[3]; vec4 uShadowTexel; vec4 uShadowOn; vec4 uCloudSh; vec4 uJit;
-                                       mat4 uHeadM[2]; vec4 uHeadPos[2]; vec4 uHeadF; vec4 uHeadR; vec4 uHeadCol; vec4 uHeadBeam; vec4 uHeadMap; };  // (the headlights: headlights.glsl)
+                                       mat4 uHeadM[2]; vec4 uHeadPos[2]; vec4 uHeadF; vec4 uHeadR; vec4 uHeadCol; vec4 uHeadBeam; vec4 uHeadMap; vec4 uOthPos[6]; vec4 uOthDir[6]; };  // (the headlights: headlights.glsl)
 // The sun's shadows (shadows.cpp: three cascades, camera-relative; texel
 // sizes (m) and the fade's start; on, out to (m), filter width (uv), strength).
 // The point is moved off its surface (along its normal and toward the sun) by
@@ -199,9 +204,14 @@ void main() {
     // The bank under the grass: dirt and sand in patches, damp just over
     // the water (and on under it: the bed's shore).
     // (Sand more toward the water, dirt toward the grass; grit near by.)
-    float sandy = 0.7 * vnoise(vWorld + vec2(41.0, 977.0), 7.0) + 0.3 * vnoise(vWorld + vec2(503.0, 29.0), 2.0) + 0.7 * (1.0 - smoothstep(0.1, 1.2, dh)) - 0.35;
-    float grit = (0.12 * vnoise(vWorld + vec2(7.0, 3.0), 0.6) + 0.08 * vnoise(vWorld + vec2(1.0, 9.0), 0.2)) * (1.0 - smoothstep(25.0, 70.0, dist));
-    vec3 shoreCol = mix(vec3(0.36, 0.29, 0.21), vec3(0.63, 0.57, 0.43), smoothstep(-0.2, 0.2, sandy)) * (0.95 + grit);
+    // (only by the water and under it: its noise is most of what the ground costs elsewhere)
+    vec3 shoreCol = vec3(0.0);
+    bool shore = dh < 3.0 || vHeight < vWater;
+    if (shore) {
+        float sandy = 0.7 * vnoise(vWorld + vec2(41.0, 977.0), 7.0) + 0.3 * vnoise(vWorld + vec2(503.0, 29.0), 2.0) + 0.7 * (1.0 - smoothstep(0.1, 1.2, dh)) - 0.35;
+        float grit = dist < 70.0 ? (0.12 * vnoise(vWorld + vec2(7.0, 3.0), 0.6) + 0.08 * vnoise(vWorld + vec2(1.0, 9.0), 0.2)) * (1.0 - smoothstep(25.0, 70.0, dist)) : 0.0;
+        shoreCol = mix(vec3(0.36, 0.29, 0.21), vec3(0.63, 0.57, 0.43), smoothstep(-0.2, 0.2, sandy)) * (0.95 + grit);
+    }
     if (dh < 3.0) c = mix(shoreCol * mix(0.6, 1.0, smoothstep(0.0, 0.35, dh)), c, smoothstep(1.5, 3.0, dh));
     float wGrass = flat_ * (1.0 - smoothstep(300.0, 700.0, vHeight));
     float trees = vForest * (1.0 - smoothstep(1300.0, 1900.0, vHeight));

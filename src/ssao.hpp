@@ -34,6 +34,7 @@ struct SsaoParams {
     float distance = 100.0f; // m: faded out by here
     int samples = 8;         // a pixel a frame (the frames before fill in)
     float history = 0.85f;   // how much of the frames before stays in each
+    float historyTaa = 0.5f; // ... at most, with TAA on (it blends them too)
 };
 
 class Ssao {

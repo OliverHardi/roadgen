@@ -114,6 +114,7 @@ struct Params {
     // At-grade intersections
     float minApproachAngle = 70.0f;   // minor roads meet the major road at least this square (deg)
     float signalImportance = 0.45f;   // crossroads of two roads this important get traffic signals
+    int signalLanes = 2;              // a stop-controlled junction with a leg this many through lanes a way gets signals instead
     float teeSignalChance = 0.5f;     // T junctions of a highway with a highway (at a node or a branch) given signals
     float countryTeeImportance = 0.24f;    // ... and of a country road with a highway, the country road this important,
     float countryTeeSignalChance = 0.35f;  // ... this often

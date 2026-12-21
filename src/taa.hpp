@@ -75,6 +75,7 @@ private:
     Gpu* gpu_ = nullptr;
     SDL_GPUGraphicsPipeline* pipe_ = nullptr;
     SDL_GPUTexture* hist_[2] = {};
+    SDL_GPUTexture* dist_[2] = {};  // (what each history saw: its distances; dist_[cur_] with hist_[cur_])
     uint32_t w_ = 0, h_ = 0, frame_ = 0;
     int cur_ = 0;
     bool primed_ = false;

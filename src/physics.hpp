@@ -46,6 +46,26 @@ using PhysCellPtr = std::unique_ptr<PhysCell, PhysCellDeleter>;
 PhysCellPtr makePhysCell(const Terrain& T, const Earthworks& ew, const std::vector<std::shared_ptr<const Stamp>>& stamps,
                          const std::vector<std::shared_ptr<const Site>>& sites, int64_t cx, int64_t cy, size_t* tris = nullptr);
 
+// The driven car's build. Its frame: x to its left, y up, z forward (as
+// Jolt's, and glTF's), from the ground under its middle at rest (m). The
+// defaults: a mid-size sedan (1.82 x 4.65, 2.70 wheelbase).
+struct CarSpec {
+    float halfW = 0.91f, halfL = 2.325f;
+    float sill = 0.18f, belt = 0.92f, roof = 1.45f;  // the body's bottom, the cabin's sill, the roof
+    float cabinFront = 0.75f, cabinRear = -1.35f, cabinHalfW = 0.78f;  // (z of the windscreen's foot, the rear window's)
+    float frontAxle = 1.375f, rearAxle = -1.325f;
+    float trackFront = 0.78f, trackRear = 0.78f;  // half tracks
+    float wheelR = 0.32f, wheelW = 0.215f;
+    float comY = 0.52f, comZ = 0.25f;  // centre of mass
+    float mass = 1400.0f;
+    // The body's collision: the convex hull of these points (x, y, z
+    // triples; a model's body), else the boxes (carBoxes' first three).
+    std::vector<float> hull;
+};
+
+// A car part's pose in the world: p_world = r (3 x 3, row major) * p + t, p in its frame.
+struct PartPose { double r[9], t[3]; };
+
 class Physics {
 public:
     Physics();
@@ -64,6 +84,8 @@ public:
 
     // Nearest hit along a ray (dir's length: how far), its normal.
     bool raycast(PhysVec from, PhysVec dir, PhysVec& hit, PhysVec& normal) const;
+    // The static world's height under (x, y), looking down from z for `depth` m (none: false).
+    bool groundBelow(double x, double y, double z, double depth, double& ground) const;
 
     // A sphere moved from `from` by `delta` against the static world,
     // sliding along what it meets (a few times); pushed out where it starts
@@ -74,6 +96,14 @@ public:
     // placed at `at` (its wheels' contact level) heading `yaw` (0 east,
     // counter-clockwise), standing still.
     void placeCar(PhysVec at, double yaw);
+    // Its build (from the next placeCar on).
+    void setCarSpec(const CarSpec& spec);
+    const CarSpec& carSpec() const;
+    // Its body (its frame as CarSpec's) and four wheels (front left, front
+    // right, rear left, rear right; each its frame turned so: x to the
+    // car's left, y up, z forward, about the wheel's centre, spun and
+    // steered), as drawn now (between steps). False: no car.
+    bool carPoses(PartPose out[5]) const;
     bool hasCar() const;
     void removeCar();
     // Driver input: throttle (-1..1, negative: reverse), steering (-1 left
@@ -88,12 +118,27 @@ public:
     // The parts to draw: the body's underside and sides, the cabin, the four wheels, as boxes' corners
     // (bit 0: +right, 1: +forward, 2: +up).
     std::vector<std::array<PhysVec, 8>> carBoxes() const;
+    // Its wheels on the ground: where each touches, the way it rolls (unit, level), its width (m).
+    struct WheelContact { PhysVec at, fwd; double width; };
+    std::vector<WheelContact> carWheelContacts() const;
 
     // Moving bodies: handles (indices), their positions.
     int addSphere(PhysVec at, double radius, double mass = 1.0);
     int addBox(PhysVec at, PhysVec half, double mass = 1.0);
     PhysVec position(int body) const;
     void removeBody(int body);
+    // Another car: a box (its middle on the ground at `at`, heading yaw,
+    // nose up pitch; len, width, height; its underside from `sill` up),
+    // moved where it's put (kinematic: it pushes, it isn't pushed) until
+    // made a free body (dynamic: from velocity `vel`).
+    int addCarBox(PhysVec at, double yaw, double pitch, double len, double width, double height, double sill, double mass);
+    void moveCarBox(int body, PhysVec at, double yaw, double pitch, double dt);  // (there dt from now)
+    void freeCarBox(int body, PhysVec vel);
+    // A body's pose: its frame's origin (a car box's: the ground under its middle), heading, pitch, roll (its left side up).
+    void pose(int body, PhysVec& at, double& yaw, double& pitch, double& roll) const;
+    // The bodies the driven car has come into contact with since the last
+    // call, and how fast (m/s, the two's speeds toward each other).
+    std::vector<std::pair<int, double>> takeCarHits();
     void step(double dt);
 
 private:

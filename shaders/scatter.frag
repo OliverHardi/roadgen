@@ -5,6 +5,7 @@ layout(location = 0) in vec3 vRel;
 layout(location = 1) in vec3 vNormal;
 layout(location = 2) in vec3 vColor;
 layout(location = 3) in float vT;
+layout(location = 4) in vec3 vCrush;  // how crushed (0..1), the way it lies (unit, xy)
 layout(set = 3, binding = 0) uniform F {
     vec4 uSun;
     vec4 uFogColor;
@@ -19,7 +20,7 @@ layout(location = 1) out vec2 fragDist;  // how far (m): the water's reflections
 
 // The sky's light (sky.cpp; 1 at the reference sun) and the fog toward the sun.
 layout(set = 3, binding = 1) uniform SkyU { vec4 uSunCol; vec4 uAmbCol; vec4 uFogSun; mat4 uShadowM[3]; vec4 uShadowTexel; vec4 uShadowOn; vec4 uCloudSh; vec4 uJit;
-                                       mat4 uHeadM[2]; vec4 uHeadPos[2]; vec4 uHeadF; vec4 uHeadR; vec4 uHeadCol; vec4 uHeadBeam; vec4 uHeadMap; };  // (the headlights: headlights.glsl)
+                                       mat4 uHeadM[2]; vec4 uHeadPos[2]; vec4 uHeadF; vec4 uHeadR; vec4 uHeadCol; vec4 uHeadBeam; vec4 uHeadMap; vec4 uOthPos[6]; vec4 uOthDir[6]; };  // (the headlights: headlights.glsl)
 // The sun's shadows (shadows.cpp: three cascades, camera-relative; texel
 // sizes (m) and the fade's start; on, out to (m), filter width (uv), strength).
 // The point is moved off its surface (along its normal and toward the sun) by
@@ -80,12 +81,24 @@ void main() {
     vec3 L = normalize(uSun.xyz), V = normalize(-vRel);
     vec3 c = vColor * mix(uRoot.rgb, uTip.rgb, vT);
     float ao = mix(1.0 - uParams.w, 1.0, smoothstep(0.0, 0.8, vT));
+    // Crushed: lying flat (its normal up, from the vertex shader), one even
+    // shade over it (the root-to-tip darkening at its mean, not brighter
+    // than the grass round it), a faint grain: a little lighter seen along
+    // the way it lies, darker against it.
+    float cr = vCrush.x;
+    if (cr > 0.0) {
+        vec2 look = normalize(vRel.xy + vec2(1e-4, 0.0));
+        float grain = dot(look, vCrush.yz);
+        ao = mix(ao, 1.0 - 0.55 * uParams.w, cr);
+        c = mix(c, vColor * mix(uRoot.rgb, uTip.rgb, 0.6), cr);
+        c *= 1.0 + 0.06 * cr * grain;
+    }
     float sh = shadowAt(vRel, n);
     float diff = max((dot(n, L) + 0.25) / 1.25, 0.0) * sh;
     vec3 amb = 0.38 * uAmbCol.rgb, lit = amb + 0.72 * diff * uSunCol.rgb;
     vec3 col = c * ao * lit;
     vec3 hl = headlightAt(vRel, n, n, 0.25), alb = toLinear(c * ao);
-    col += c * vec3(1.0, 0.95, 0.55) * pow(max(dot(-V, L), 0.0), 3.0) * smoothstep(0.1, 0.9, vT) * uLight.x * sh * uSunCol.rgb;
+    col += c * vec3(1.0, 0.95, 0.55) * pow(max(dot(-V, L), 0.0), 3.0) * smoothstep(0.1, 0.9, vT) * uLight.x * sh * uSunCol.rgb * (1.0 - 0.7 * cr);
     if (uParams.y > 0.5) col = col * 0.55 + 0.25;
     float fg = 1.0 - exp(-length(vRel) * uParams.x);
     frag = vec4(toLinear(mix(col, toDisplay(fogAt(vRel)), fg)) + alb * hl * (1.0 - fg), 1.0);

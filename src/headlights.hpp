@@ -1,7 +1,7 @@
 #pragma once
-// The car's headlights: two low-beam lamps, for now carried by the camera
-// (below and either side of the eye, aimed along its heading, level), until
-// there is a car to put them on. Every lit shader adds their light
+// The car's headlights: two low-beam lamps, carried by the driven car (at
+// its model's front lights, aimed the way it points), else by the camera
+// (below and either side of the eye, aimed along its heading, level). Every lit shader adds their light
 // (shaders/headlights.glsl): a low beam's pattern (a sharp top edge just
 // under level, raised on the kerb side, falling off to the sides and
 // toward the bonnet), as the inverse square of the distance, out to a range.
@@ -29,7 +29,7 @@ struct HeadlightParams {
     float spacing = 1.4f;     // m between the lamps
     float below = 0.6f;       // m below the eye
     float ahead = 0.0f;       // m ahead of it
-    bool shadows = true;      // (only while the sun's aren't drawn)
+    bool shadows = false;     // (only while the sun's aren't drawn; off for now)
     float softness = 0.8f;    // the filter's width (texels)
     int resolution = 512;     // each lamp's map: texels across (and half that up)
     float bias = 1.0f;        // the receivers' offset along their normal (texels)
@@ -38,6 +38,7 @@ struct HeadlightParams {
 class Headlights {
 public:
     static constexpr int kLamps = 2;
+    static constexpr int kOthers = 6;  // the nearest traffic's lamps that light the scene (the rest only glow)
     static constexpr int kRes = 2048;  // (the sun's maps' size: the most a lamp's can be across)
     HeadlightParams p;
 
@@ -51,6 +52,8 @@ public:
         float col[4];    // linear, times the intensity; w: shadowed
         float beam[4];   // tan spread, tan cutoff, tan kerb rise, normal offset (m per m away)
         float map[4];    // a lamp's map in the texture (its size, uv: lamp i's from i times its height up), the filter's width (uv)
+        float othPos[kOthers][4];  // the other cars' lamps (one each, its front's middle; camera-relative), w: how much (0: none)
+        float othDir[kOthers][4];  // ... the way they point (unit)
     };
 
     // This frame's lamps, from the camera's heading (yaw: 0 east). sunMaps: the
@@ -58,7 +61,15 @@ public:
     // sun's height (unit vector's z): the lamps fade in as it sets (gone by
     // ~5 degrees up: they're set to read at night, against the sun's light
     // they'd be floodlights).
-    void update(double yaw, bool sunMaps, double sunZ);
+    // on: how much they're on whatever the sun (the driven car in a tunnel: 0..1).
+    void update(double yaw, bool sunMaps, double sunZ, double on = 0.0);
+    bool night() const { return p.on && nightFade_ > 0.0f; }  // (the sun's set: the traffic's lights on)
+    // The car carrying them (from the next update on, until let go): its two
+    // lamps (left, right; camera-relative), the way it points (unit).
+    void carry(const double lamps[kLamps][3], const double fwd[3]);
+    void letGo() { carried_ = false; }
+    // This frame's other cars' lamps (n up to kOthers; camera-relative: pos w how much, dir unit).
+    void others(const float pos[][4], const float dir[][4], int n);
     bool lit() const { return lit_; }
     bool shadowed() const { return shadowed_; }
     const float* viewProj(int k) const { return m_[k]; }
@@ -75,7 +86,11 @@ public:
 
 private:
     bool lit_ = false, shadowed_ = false;
-    float fade_ = 1.0f;  // the sun's fade
+    bool carried_ = false;
+    double carPos_[kLamps][3] = {}, carFwd_[3] = {1, 0, 0};
+    float othPos_[kOthers][4] = {}, othDir_[kOthers][4] = {};
+    float fade_ = 1.0f;  // the sun's fade (or on in a tunnel)
+    float nightFade_ = 1.0f;  // ... the sun's alone
     int w_ = 1024, h_ = 512;  // each map (texels)
     float m_[kLamps][16] = {};
     double pos_[kLamps][3] = {}, f_[3] = {}, r_[3] = {}, u_[3] = {};

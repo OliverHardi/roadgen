@@ -130,6 +130,8 @@ public:
     // from the level-0 nodes drawn (camera-relative origin, layer, heights' range).
     struct Node { double ox, oy; int layer; float zmin, zmax; };
     void plan(const std::vector<Node>& nodes, V2 cam, double camZ, const double planes[5][4], const float detail[4]);
+    // The crushed grass (crush.hpp) for this frame's compute pass (null: none), its params.
+    void setCrush(SDL_GPUTexture* tex, SDL_GPUSampler* sampler, const float params[4]);
     // After the uploads, before the render pass: the compute pass.
     void generate(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* heights, SDL_GPUSampler* nearest, double time);
     // In the scene's render pass.
@@ -153,7 +155,7 @@ public:
 private:
     SDL_GPUTextureSamplerBinding shadowMap_[2]{};  // (and the clouds' shadow)
     struct Chunk { float a[4], b[4]; int32_t c[4]; };
-    struct CompU { float planes[5][4], cam[4], detail[4], keep[4], shape[4], look[4], lod[4]; uint32_t cap[4]; float wind[4], color[4], base[4], dryCol[4], texMean[4], mul[4], clump[4]; };
+    struct CompU { float planes[5][4], cam[4], detail[4], keep[4], shape[4], look[4], lod[4]; uint32_t cap[4]; float wind[4], color[4], base[4], dryCol[4], texMean[4], mul[4], clump[4], crush[4]; };
     struct Mesh { uint32_t firstIndex = 0, indices = 0; int32_t baseVertex = 0; };
     bool loadMeshes();
     SDL_GPUGraphicsPipeline* pipeline(bool wire);
@@ -164,6 +166,8 @@ private:
     ScatterKind kind_;
     SDL_GPUTexture* masks_ = nullptr;
     bool ownMasks_ = false;
+    SDL_GPUTexture *crush_ = nullptr, *noCrush_ = nullptr;  // (noCrush_: 1 x 1, bound when there's none)
+    SDL_GPUSampler* crushSampler_ = nullptr;
     SDL_GPUComputePipeline* gen_ = nullptr;
     SDL_GPUGraphicsPipeline* pipes_[2] = {};  // [wire]
     SDL_GPUBuffer *insts_ = nullptr, *args_ = nullptr, *chunkBuf_ = nullptr, *vb_ = nullptr, *ib_ = nullptr;

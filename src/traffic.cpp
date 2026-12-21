@@ -53,6 +53,51 @@ double idm(const Traffic& t, double v, double v0, double gap, double vl) {
 
 }  // namespace
 
+// Each obstacle on the lanes it overlaps: within 1.1 m of a lane's middle
+// (a car there, 0.9 m half wide, would touch it), and its height.
+void Traffic::placeObstacles(const LaneGraph& g) {
+    for (int l : obsLanes_) obsOn_[l].clear();
+    obsLanes_.clear();
+    for (const TrafficObstacle& o : obstacles) {
+        const double R = 0.5 * std::hypot(o.len, o.width) + 3.0;
+        for (size_t li = 0; li < g.lanes.size(); ++li) {
+            const Box& b = box_[li];
+            if (o.x < b.lo.x - R || o.x > b.hi.x + R || o.y < b.lo.y - R || o.y > b.hi.y + R) continue;
+            const LanePath& L = g.lanes[li];
+            double best = 1e18, bs = 0, bz = 0, byaw = 0;
+            for (size_t k = 1; k < L.pts.size(); ++k) {
+                const LP3 &a = L.pts[k - 1], &c = L.pts[k];
+                const double dx = c.x - a.x, dy = c.y - a.y, l2 = dx * dx + dy * dy;
+                const double t = l2 > 0 ? std::clamp(((o.x - a.x) * dx + (o.y - a.y) * dy) / l2, 0.0, 1.0) : 0.0;
+                const double qx = a.x + dx * t - o.x, qy = a.y + dy * t - o.y, d2 = qx * qx + qy * qy;
+                if (d2 < best) best = d2, bs = L.s[k - 1] + t * (L.s[k] - L.s[k - 1]), bz = a.z + (c.z - a.z) * t, byaw = std::atan2(dy, dx);
+            }
+            if (std::abs(bz - o.z) > 3.0) continue;  // (a lane over or under it)
+            const double dyaw = o.yaw - byaw, ca = std::abs(std::cos(dyaw)), sa = std::abs(std::sin(dyaw));
+            const double across = 0.5 * (o.len * sa + o.width * ca), along = 0.5 * (o.len * ca + o.width * sa);
+            if (std::sqrt(best) - across > 1.1) continue;
+            if (bs + along < 0 || bs - along > L.length()) continue;
+            if (obsOn_[li].empty()) obsLanes_.push_back((int)li);
+            obsOn_[li].push_back({bs, along, std::max(0.0, o.v * std::cos(dyaw))});
+        }
+    }
+}
+
+bool Traffic::obstacleNear(int lane, double s0, double s1) const {
+    for (const ObsOn& o : obsOn_[lane])
+        if (o.s + o.half >= s0 && o.s - o.half <= s1) return true;
+    return false;
+}
+
+void Traffic::bump(uint32_t id, double pause) {
+    for (TrafficCar& c : cars_)
+        if (c.id == id) c.pause = std::min(std::max(c.pause, pause), 8.0);
+}
+
+void Traffic::remove(uint32_t id) {
+    cars_.erase(std::remove_if(cars_.begin(), cars_.end(), [&](const TrafficCar& c) { return c.id == id; }), cars_.end());
+}
+
 uint64_t Traffic::laneKey(const LanePath& L) {
     if (L.pts.empty()) return 0;
     auto q = [](double v) { return (uint64_t)(int64_t)std::llround(v * 2.0); };
@@ -74,6 +119,7 @@ void Traffic::prepare(const LaneGraph& g) {
     }
     onLane_.assign(g.lanes.size(), {});
     ghosts_.assign(g.lanes.size(), {});
+    obsOn_.assign(g.lanes.size(), {}), obsLanes_.clear();
     nearAt_ = {1e30, 1e30};
     predIn_.assign(g.lanes.size(), {});
     ruled_.assign(g.lanes.size(), 0);
@@ -334,7 +380,12 @@ bool Traffic::gapOn(const LaneGraph& g, const TrafficCar& c, int T, double sT, d
     const double gF = lead ? lead->s - sT - 0.5 * (lead->len + c.len) : 1e9;
     const double gB = fol ? sT - fol->s - 0.5 * (fol->len + c.len) : 1e9;
     if (gF < 1.5 || gB < 1.5) return false;
-    const double aNew = idm(*this, c.v, v0_[T], gF, lead ? lead->v : 0.0);
+    double aNew = idm(*this, c.v, v0_[T], gF, lead ? lead->v : 0.0);
+    for (const ObsOn& o : obsOn_[T]) {  // (the driven car, a wreck: not into it, and slower behind it)
+        const double gO = o.s - sT - o.half - 0.5 * c.len;
+        if (std::abs(o.s - sT) < o.half + 0.5 * c.len + 1.5) return false;
+        if (gO > 0) aNew = std::min(aNew, idm(*this, c.v, v0_[T], gO, o.v));
+    }
     if (aNew < -bsafe) return false;
     double aF = 0, aFOld = 0;
     if (fol) {
@@ -377,6 +428,25 @@ void Traffic::laneChanges(const LaneGraph& g, double dt) {
         TrafficCar& c = cars_[i];
         const LanePath& L = g.lanes[c.lane];
         if (L.type != kLaneRoad || c.lcT < 1.0) continue;
+        // Round an obstacle stopped (or crawling) ahead: into a lane beside
+        // with a gap and clear of it (the left first: overtaking).
+        if (c.blockGap < 60.0 && c.blockV < 2.0 && (steps_ + c.id) % 5 == 0) {
+            int took = -1;
+            for (int pass = 0; pass < 2 && took < 0; ++pass)
+                for (size_t bi = 0; bi < L.beside.size() && took < 0; ++bi) {
+                    const LanePath::Beside& b = L.beside[bi];
+                    if (b.left != (pass == 0) || c.s < b.from || c.s > b.to - 20.0 || g.lanes[b.lane].type != kLaneRoad) continue;
+                    const double sT = b.at + (c.s - b.from);
+                    if (obstacleNear(b.lane, sT - 10.0, sT + c.blockGap + 20.0)) continue;
+                    if (gapOn(g, c, b.lane, sT, 4.0)) took = (int)bi;
+                }
+            if (took >= 0) {
+                changeLane(g, c, L.beside[took]);
+                c.route.clear();
+                ++st_.around;
+                continue;
+            }
+        }
         if (!c.route.empty() && c.route[0].lane != c.lane) {
             const int bi = besideToward(g, c.lane, c.route[0].lane, c.s);
             if (bi < 0 || c.s > L.beside[bi].to - 3.0) {
@@ -419,6 +489,7 @@ void Traffic::laneChanges(const LaneGraph& g, double dt) {
                 aOld = idm(*this, c.v, v0_[c.lane], cars_[j].s - c.s - 0.5 * (cars_[j].len + c.len), cars_[j].v);
                 break;
             }
+        if (c.blockGap < 1e9) aOld = std::min(aOld, idm(*this, c.v, v0_[c.lane], c.blockGap, c.blockV));
         double best = 0;
         int bestB = -1;
         for (size_t bi = 0; bi < L.beside.size(); ++bi) {
@@ -455,7 +526,8 @@ void Traffic::update(const LaneGraph& g, V2 focus, double dt, double now) {
         return;
     }
     prepare(g);
-    for (TrafficCar& c : cars_) c.px = c.x, c.py = c.y, c.pz = c.z, c.pyaw = c.yaw;
+    placeObstacles(g);
+    for (TrafficCar& c : cars_) c.px = c.x, c.py = c.y, c.pz = c.z, c.pyaw = c.yaw, c.ppitch = c.pitch, c.proll = c.roll;
     const double span = std::min(dt, 0.25);
     const int n = std::max(1, (int)std::ceil(span / 0.05));
     for (int i = 0; i < n; ++i) step(g, focus, span / n, now - span + span * (i + 1) / n);
@@ -463,7 +535,7 @@ void Traffic::update(const LaneGraph& g, V2 focus, double dt, double now) {
     for (TrafficCar& c : cars_) {
         pose(g, c);
         if (!c.posed) {
-            c.px = c.x, c.py = c.y, c.pz = c.z, c.pyaw = c.yaw, c.posed = true;
+            c.px = c.x, c.py = c.y, c.pz = c.z, c.pyaw = c.yaw, c.ppitch = c.pitch, c.proll = c.roll, c.posed = true;
             continue;
         }
         // Drawn turning no faster than 1.5 rad/s, or v/5 m (smooths kinks where lanes join).
@@ -519,6 +591,7 @@ void Traffic::step(const LaneGraph& g, V2 focus, double dt, double now) {
             }
         }
         double a = idm(*this, c.v, v0_[c.lane], 1e9, 0);
+        c.blockGap = 1e9, c.blockV = 0;
         int lane = c.lane;
         double from = c.s, dist = 0;  // (dist: from the car's middle to `from` on `lane`)
         for (size_t r = 0; dist < kLook; ++r) {
@@ -577,6 +650,15 @@ void Traffic::step(const LaneGraph& g, V2 focus, double dt, double now) {
             }
             for (const auto& [j, gs] : ghosts_[lane])
                 if (ahead(cars_[j], gs)) a = std::min(a, idm(*this, c.v, v0_[c.lane], dist + (gs - from) - 0.5 * (cars_[j].len + c.len), cars_[j].v));
+            // Obstacles (the driven car, wrecks) on it ahead: as a car there
+            // (its middle past ours; on lanes further on, its back past where we come on).
+            for (const ObsOn& o : obsOn_[lane]) {
+                if (r == 0 ? o.s <= from : o.s + o.half <= from) continue;
+                if (o.s - o.half > exitAt + 0.5 * c.len) continue;
+                const double gap = dist + (o.s - from) - o.half - 0.5 * c.len;
+                a = std::min(a, idm(*this, c.v, v0_[c.lane], gap, o.v));
+                if (lane == c.lane && gap < c.blockGap) c.blockGap = gap, c.blockV = o.v;
+            }
             // Letting a car beside in (zipper): it, where it is, as if ahead.
             if (r == 0 && c.yieldTo >= 0) {
                 const TrafficCar& w = cars_[c.yieldTo];
@@ -611,6 +693,7 @@ void Traffic::step(const LaneGraph& g, V2 focus, double dt, double now) {
             // A slower lane from here: down to its speed where it starts, evenly.
             if (v0_[lane] < c.v) a = std::min(a, -(c.v * c.v - (double)v0_[lane] * v0_[lane]) / (2.0 * std::max(dist - 0.5 * c.len, 1.0)));
         }
+        if (c.pause > 0) a = std::min(a, -6.0);  // (bumped: stopping, staying stopped a while)
         acc[i] = std::clamp(a, -8.0, 4.0);
     }
     std::vector<TrafficCar> kept;
@@ -619,6 +702,7 @@ void Traffic::step(const LaneGraph& g, V2 focus, double dt, double now) {
         TrafficCar& c = cars_[i];
         const double v1 = std::max(0.0, c.v + acc[i] * dt);
         c.s += 0.5 * (c.v + v1) * dt, c.v = v1;
+        if (c.pause > 0) c.pause = std::max(0.0, c.pause - dt);
         if (c.stuck < 60.0 && c.v < 0.3 && c.stuck + dt >= 60.0) {
             ++st_.stuck60;
         }
@@ -693,6 +777,11 @@ void Traffic::step(const LaneGraph& g, V2 focus, double dt, double now) {
             }
         }
     }
+    // Check: a car into an obstacle on its lane (the driven car, a wreck).
+    for (int li : obsLanes_)
+        for (int j : onLane_[li])
+            for (const ObsOn& o : obsOn_[li])
+                if (std::abs(cars_[j].s - o.s) < o.half + 0.5 * cars_[j].len - 0.3) ++st_.obsHits;
     // Check: two cars within 1 m of a conflict point they share (each pair once).
     for (size_t li = 0; li < onLane_.size(); ++li) {
         if (onLane_[li].empty() || g.lanes[li].ix < 0) continue;
@@ -750,7 +839,7 @@ void Traffic::spawn(const LaneGraph& g, V2 focus) {
             if (std::abs(o.s - s) < 25.0) clear = false;
             if (o.s > s && o.s - s < ahead) ahead = o.s - s, aheadV = o.v;
         }
-        if (!clear) continue;
+        if (!clear || obstacleNear(li, s - 30.0, s + 30.0)) continue;
         TrafficCar c;
         c.id = nextId_++;
         c.lane = li, c.laneKey = laneKey(L), c.s = s;
