@@ -579,6 +579,7 @@ struct ArchLook {
 
 void archBridge(const Ctx& C, const BridgeRun& br, bool stone) {
     Builder& B = C.B;
+    const MatScope ms(B, stone ? 0u : kMatBoard);  // (board-marked panels)
     const uint64_t sd0 = C.seed;
     // Stone: a warm or a grey sandstone per bridge; concrete: board-marked
     // panels, the rings and quoins in dressed stone.
@@ -929,6 +930,7 @@ void trussBridge(const Ctx& C, const BridgeRun& br, double w0, double w1) {
 // (Only its part between stations w0 and w1: a long viaduct is built in pieces.)
 void girderBridge(const Ctx& C, const BridgeRun& br, const std::vector<GoreSpan>& gores, double w0, double w1) {
     Builder& B = C.B;
+    const MatScope ms(B, kMatConcreteFlat);  // (the piers: board-formed, below)
     const uint32_t cGirder = col(186, 184, 176), cSoffit = col(150, 150, 146), cEdge = col(178, 178, 172), cBarrier = col(198, 198, 192),
                    cPier = col(172, 170, 162), cCap = col(178, 176, 168), cBearing = col(60, 60, 62);
     const Plan P = girderPlan(C, br);
@@ -1023,6 +1025,7 @@ void girderBridge(const Ctx& C, const BridgeRun& br, const std::vector<GoreSpan>
                     const double l = mid + sdd * (cw - th * 0.5 + 0.5 * th * std::cos(ang)), t = sdd * 0.5 * th * std::sin(ang);
                     pl.push_back(plan(t, l));
                 }
+            const MatScope pierMs(B, kMatBoard);
             prism(B, pl, zg - 1.5, zc + 0.01, cPier);
             boxS(C, sp - th, sp + th, mid - cw - 0.6, mid + cw + 0.6, zg - 1.2, zg + 0.3, shade(cPier, 0.9));
         }

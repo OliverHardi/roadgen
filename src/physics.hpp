@@ -29,6 +29,9 @@ struct PhysVec { double x = 0, y = 0, z = 0; };
 // A solid box standing on the line a..b (its bottom's centre line), w
 // across and h up (a == b: w x w).
 struct PhysBox { PhysVec a, b; float w, h; };
+// One box of a prop (props.hpp): its centre and half extents in the prop's
+// frame (from its foot: x across, y the way it faces, z up), its mass (kg).
+struct PhysPropBox { float c[3], half[3], mass; };
 
 // The cell a point is in (its key: Physics' cells are keyed so).
 inline uint64_t physCellKey(double x, double y) {
@@ -127,6 +130,14 @@ public:
     int addBox(PhysVec at, PhysVec half, double mass = 1.0);
     PhysVec position(int body) const;
     void removeBody(int body);
+    // A roadside prop: its boxes, its foot at `foot`, its x axis heading yaw.
+    // Made asleep (it stays put until something hits it).
+    int addProp(PhysVec foot, double yaw, const std::vector<PhysPropBox>& boxes);
+    // Where it is: its frame's rotation (row major: world from its frame)
+    // and its foot. False (and nothing set) while it sleeps.
+    bool propPose(int body, double R[9], PhysVec& foot) const;
+    // A body's velocity set (m/s; and its spin, rad/s about the world axes), woken.
+    void setVelocity(int body, PhysVec v, PhysVec spin);
     // Another car: a box (its middle on the ground at `at`, heading yaw,
     // nose up pitch; len, width, height; its underside from `sill` up),
     // moved where it's put (kinematic: it pushes, it isn't pushed) until

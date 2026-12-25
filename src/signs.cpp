@@ -8,6 +8,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "props.hpp"
 #include "surface.hpp"
 
 #ifndef RG_ASSET_DIR
@@ -108,6 +109,7 @@ struct Out {
     Builder& B;
     std::vector<uint8_t>& panels;
     int lod;
+    std::vector<Prop>* props = nullptr;  // set: each assembly a prop (props.hpp) instead
     void vert(V3 p, float u, float v, V3 n) {
         SignVtx s{(float)(p.x - B.ox), (float)(p.y - B.oy), (float)p.z, (uint16_t)std::lround(u * 65535.0), (uint16_t)std::lround(v * 65535.0),
                   (int8_t)std::lround(n.x * 127), (int8_t)std::lround(n.y * 127), (int8_t)std::lround(n.z * 127), 0};
@@ -143,6 +145,37 @@ struct Out {
     void assembly(V2 at, double ground, double edgeZ, double bottom, V2 n2, const std::vector<Panel>& ps, const std::vector<Panel>& back = {}) {
         static const bool list = std::getenv("RG_SIGNS") != nullptr;  // (debugging: every sign built near, with where it faces)
         if (list && lod == 0) std::printf("sign %s at %.1f %.1f facing %.2f %.2f\n", ps[0].name.c_str(), at.x, at.y, n2.x, n2.y);
+        if (props) {  // built in its own frame (facing its y), from its foot; its collision a post and a board
+            Prop pr;
+            const double F = std::min(ground, edgeZ) - 0.6;
+            pr.x = at.x, pr.y = at.y, pr.z = F, pr.yaw = std::atan2(-n2.x, n2.y);
+            Builder PB{pr.verts, 0, 0};
+            Out o{PB, pr.panels, lod};
+            o.assembly(V2{0, 0}, ground - F, edgeZ - F, bottom, V2{0, 1}, ps, back);
+            float top = 0, lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+            for (size_t k = 0; k + kVtxBytes <= pr.verts.size(); k += kVtxBytes) {
+                float v[3];
+                std::memcpy(v, pr.verts.data() + k, 12);
+                top = std::max(top, v[2]);
+            }
+            for (size_t k = 0; k + sizeof(SignVtx) <= pr.panels.size(); k += sizeof(SignVtx)) {
+                SignVtx v;
+                std::memcpy(&v, pr.panels.data() + k, sizeof v);
+                const float q[3] = {v.x, v.y, v.z};
+                for (int c = 0; c < 3; ++c) lo[c] = std::min(lo[c], q[c]), hi[c] = std::max(hi[c], q[c]);
+            }
+            const float g = (float)(ground - F);
+            pr.base = g;
+            pr.boxes.push_back({{0, 0, 0.5f * (g + top)}, {0.035f, 0.035f, 0.5f * (top - g)}, 12.0f});
+            if (lo[0] < hi[0]) {
+                const float area = (hi[0] - lo[0]) * (hi[2] - lo[2]);
+                pr.boxes.push_back({{0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), 0.5f * (lo[2] + hi[2])},
+                                    {0.5f * (hi[0] - lo[0]), std::max(0.015f, 0.5f * (hi[1] - lo[1])), 0.5f * (hi[2] - lo[2])},
+                                    std::max(3.0f, 8.0f * area)});
+            }
+            props->push_back(std::move(pr));
+            return;
+        }
         const V3 n{n2.x, n2.y, 0}, u{-n2.y, n2.x, 0};  // (its traffic travels -n: on its right, u)
         double h = 0;
         for (const Panel& p : ps) h += p.w * p.pic->aspect + 0.05;
@@ -317,9 +350,10 @@ void beam(Builder& B, V3 a, V3 b, double half, uint32_t c) {
 
 void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const Stamp& st,
                     const std::vector<std::pair<double, double>>& ranges, const std::vector<GoreSpan>& spans, const std::vector<Gore>& gores,
-                    const std::vector<SignLeg>& legs, const std::vector<ExitSign>& exits, Builder& B, std::vector<uint8_t>& panels, int lod) {
+                    const std::vector<SignLeg>& legs, const std::vector<ExitSign>& exits, Builder& B, std::vector<uint8_t>& panels, int lod,
+                    std::vector<Prop>* props) {
     if (lod >= 2 || r.pts.size() < 2 || atlas().empty()) return;
-    Out out{B, panels, lod};
+    Out out{B, panels, lod, lod == 0 ? props : nullptr};
     const double sMax = (r.pts.size() - 1) * r.step;
     size_t i0, i1;
     drawRange(r, i0, i1);

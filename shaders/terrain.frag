@@ -16,7 +16,9 @@ layout(location = 9) in float vBank;    // how high over the water nearby (m)   
 // (the road's grade into it, its bank: rise per m to the left, -, -).
 // ground: textures on (0 / 1), repeat near the camera (m), growing from (m), normal strength;
 // groundMore: the grass texture's mean colour (rgb), the repeat's growth rate (doublings per doubling of distance).
-layout(set = 3, binding = 0) uniform FragU { vec4 uSun; vec4 uFogColor; vec4 uParams; vec4 uPortal[48]; vec4 uGround; vec4 uGroundMore; vec4 uWind; vec4 uWindMore; vec4 uGrassMul; vec4 uCamMod; vec4 uCanopyCol; vec4 uCanopyMore; };
+layout(set = 3, binding = 0) uniform FragU { vec4 uSun; vec4 uFogColor; vec4 uParams; vec4 uPortal[48]; vec4 uGround; vec4 uGroundMore; vec4 uWind; vec4 uWindMore; vec4 uGrassMul; vec4 uCamMod; vec4 uCanopyCol; vec4 uCanopyMore; vec4 uSurf[7]; vec4 uSurfMore; };
+// uSurf: asphalt, gravel, rock, forest floor, concrete (board, flat, brushed): their textures' means (rgb), repeats (m; 0: off): road.frag; here the
+// gravel by the roads, the rock on steep slopes and the woods' floor
 // uCanopyCol: the canopy's colour (the trees' slices' mean); uCanopyMore: crown size (m), crown contrast
 // uGrassMul: the grass's overall colour multiplier (rgb; the tufts take it too)
 // uWind: direction (xy), strength, time x speed; uWindMore: ground bend, out to (m), -, -
@@ -30,6 +32,12 @@ layout(set = 2, binding = 4) uniform sampler2DArray uSlope;  // the ground's slo
 layout(set = 2, binding = 5) uniform sampler2D uCanopyTex;   // the woods from above, tiling (view3d.cpp: makeCanopyTexture): colour multiplier, halved
 layout(set = 2, binding = 9) uniform sampler2DArray uMask;    // level-0 tiles' grass masks (scatter.cpp): g, how clear of the roads (0.5 m texels)
 layout(set = 2, binding = 6) uniform sampler2D uCanopyNrm;   // ... its normals (world: x, y up the tile)
+layout(set = 2, binding = 10) uniform sampler2D uGravelDiff;  // the roads' gravel (road.frag's): colour, normals
+layout(set = 2, binding = 11) uniform sampler2D uGravelNrm;
+layout(set = 2, binding = 12) uniform sampler2D uRockDiff;    // rock on steep slopes: colour, normals (projected from the side)
+layout(set = 2, binding = 13) uniform sampler2D uRockNrm;
+layout(set = 2, binding = 14) uniform sampler2D uForestDiff;  // the woods' floor: colour, normals (the grass's repeat)
+layout(set = 2, binding = 15) uniform sampler2D uForestNrm;
 layout(location = 0) out vec4 frag;
 layout(location = 1) out vec2 fragDist;  // how far (m): the water's reflections and refraction read it (view3d.cpp); the share of
                                           // the pixel the sky's light makes, times how much AO it takes (ssao.cpp)
@@ -227,11 +235,15 @@ void main() {
             // the repeat doesn't show.
             vec2 vw = vec2(vWorld.x, -vWorld.y) / (uGround.y * 64.0) + vec2(0.37, 0.71);
             float v = dot(texture(uGrassPlain, vw).rgb, vec3(1.0)) / max(dot(uGroundMore.rgb, vec3(1.0)), 1e-3);
+            // The woods' floor (its own texture, at the grass's repeat): as much as the woods are of the two.
+            float fw = uSurf[3].w > 0.0 ? wWoods / max(wGrass + wWoods, 1e-3) : 0.0;
+            if (fw > 0.004) g = mix(g, groundSample(uForestDiff, sc, vec2(0.0)).rgb, fw);
             g *= mix(1.0, v, 0.6);
             // The normal map, fading out by 150 m (not sampled beyond).
             float nf = uGround.w * (1.0 - smoothstep(100.0, 150.0, dist));
             if (nf > 0.0) {
                 vec3 tn = groundSample(uGrassNrm, sc, vec2(0.0)).xyz * 2.0 - 1.0;
+                if (fw > 0.004) tn = mix(tn, groundSample(uForestNrm, sc, vec2(0.0)).xyz * 2.0 - 1.0, fw);
                 tn.xy *= nf;
                 vec3 T = normalize(vec3(1.0, 0.0, 0.0) - n * n.x), B = cross(n, T);
                 gn = normalize(T * tn.x + B * tn.y + n * max(tn.z, 0.05));
@@ -278,8 +290,25 @@ void main() {
         nl = normalize(mix(nl, cn, wCanopy));
     }
     float wRock = smoothstep(0.45, 0.75, 1.0 - n.z) * (1.0 - wCanopy);  // steep
-    c = mix(c, vec3(0.42, 0.40, 0.37), wRock);
-    nl = normalize(mix(nl, n, wRock));
+    vec3 rc = vec3(0.42, 0.40, 0.37), rn = n;
+    if (wRock > 0.004 && uSurf[2].w > 0.0 && uGround.x > 0.5) {
+        // Projected from the side (two axes, blended by the slope's facing: no
+        // stretch down a cliff), its brightness varied at 8 times the repeat so it doesn't show.
+        vec2 bw = pow(abs(n.xy), vec2(4.0));
+        bw /= max(bw.x + bw.y, 1e-4);
+        vec2 qx = vec2(vWorld.y * sign(n.x), -vHeight) / uSurf[2].w, qy = vec2(-vWorld.x * sign(n.y), -vHeight) / uSurf[2].w;
+        rc = texture(uRockDiff, qx).rgb * bw.x + texture(uRockDiff, qy).rgb * bw.y;
+        rc *= 0.8 + 0.4 * dot(texture(uRockDiff, vWorld / (uSurf[2].w * 8.0) + 0.43).rgb, vec3(0.333)) / max(dot(uSurf[2].rgb, vec3(0.333)), 1e-3) * 0.5;
+        float nf = 1.0 - smoothstep(100.0, 150.0, dist);
+        if (nf > 0.0) {
+            vec2 tx = texture(uRockNrm, qx).xy * 2.0 - 1.0, ty = texture(uRockNrm, qy).xy * 2.0 - 1.0;
+            vec3 Tx = normalize(vec3(0.0, sign(n.x), 0.0) - n * n.y * sign(n.x)), Ty = normalize(vec3(-sign(n.y), 0.0, 0.0) + n * n.x * sign(n.y));
+            vec3 Bz = normalize(vec3(0.0, 0.0, 1.0) - n * n.z);
+            rn = normalize(n + ((Tx * tx.x + Bz * tx.y) * bw.x + (Ty * ty.x + Bz * ty.y) * bw.y) * nf);
+        }
+    }
+    c = mix(c, rc, wRock);
+    nl = normalize(mix(nl, rn, wRock));
     // Gravel by the roads: the verges' own (their mesh's colour, road.frag),
     // over the ground they run into, fading to whatever the ground is where
     // the tufts start (the grass mask's road clearing, its edge broken up as
@@ -289,8 +318,19 @@ void main() {
         if (clr < 0.999) {
             float bn = 0.6 * vnoise(vWorld + vec2(211.0, 37.0), 3.0) + 0.4 * vnoise(vWorld + vec2(59.0, 401.0), 1.2);
             float wGravel = (1.0 - smoothstep(0.0, 1.0, clr * 1.3 - 0.15 + 0.3 * bn)) * (1.0 - vMorph);
-            c = mix(c, vec3(128.0, 120.0, 104.0) / 255.0, wGravel);
-            nl = normalize(mix(nl, n, wGravel));
+            vec3 gc = vec3(128.0, 120.0, 104.0) / 255.0, gn = n;  // (the verges' colour: road.frag's, its texture over it)
+            if (uSurf[1].w > 0.0 && uGround.x > 0.5) {
+                vec2 q = vec2(vWorld.x, -vWorld.y) / uSurf[1].w;
+                gc *= texture(uGravelDiff, q).rgb / max(uSurf[1].rgb, vec3(1e-3));
+                float nf = 1.0 - smoothstep(40.0, 80.0, dist);
+                if (nf > 0.0) {
+                    vec2 tn = texture(uGravelNrm, q).xy * 2.0 - 1.0;
+                    vec3 T = normalize(vec3(1.0, 0.0, 0.0) - n * n.x), B = cross(n, T);
+                    gn = normalize(n + (T * tn.x + B * tn.y) * nf);
+                }
+            }
+            c = mix(c, gc, wGravel);
+            nl = normalize(mix(nl, gn, wGravel));
         }
     }
     // Lake, river and sea beds (under the water pass): the shore's dirt and

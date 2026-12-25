@@ -1,4 +1,5 @@
 #include "view3d.hpp"
+#include "interior.hpp"
 #include "ground.hpp"
 
 #include "images.hpp"
@@ -10,6 +11,7 @@
 #include "mesh.hpp"
 #include "bridges.hpp"
 #include "signs.hpp"
+#include "props.hpp"
 
 #include <algorithm>
 #include <map>
@@ -66,6 +68,8 @@ struct FragU {
     float camMod[4];                    // camera xy mod 4096 (the ground textures' frame), -, -
     float canopyCol[4];                 // terrain only: the canopy's colour (rgb), -
     float canopyMore[4];                // ... crown size (m), crown contrast, -, -
+    float surf[7][4];                   // asphalt, gravel, rock, forest floor, concrete (board, flat, brushed): colour maps' means (rgb), repeat (m; divides 4096; 0: off)
+    float surfMore[4];                  // the camera's height (the concrete's frame on walls), -, -, -
 };
 struct ObjU { float offset[4]; };
 
@@ -181,6 +185,7 @@ double boxDist2(double x0, double y0, double z0, double x1, double y1, double z1
 
 // Paint: each run a band of its width, flat on the surface, a little above it.
 void paintLines(const std::vector<PaintLine>& lines, Builder& B, uint32_t white, uint32_t yellow) {
+    const MatScope ms(B, kMatPaint);
     for (const PaintLine& pl : lines)
         for (const std::vector<P3>& run : pl.runs)
             for (size_t k = 0; k + 1 < run.size(); ++k) {
@@ -345,8 +350,10 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
         double l0[kB], l1[kB];
         if (lod >= 2) {  // (one band: the track's colour, blending from the pavement's)
             auto c = [&](size_t k) { return (mixCol(asphalt, dTrack, r.dirtAt(ss[k])) & 0x00ffffffu) | 0xff000000u; };
+            auto mt = [&](size_t k) { const double d = r.dirtAt(ss[k]); return matOf(1.0 - d, d); };
             for (size_t k = 0; k + 1 < m; ++k)
-                B.quad4(at(k, edgeR(k), 0), at(k + 1, edgeR(k + 1), 0), at(k + 1, edgeL(k + 1), 0), at(k, edgeL(k), 0), c(k), c(k + 1), c(k + 1), c(k));
+                B.quad4(at(k, edgeR(k), 0), at(k + 1, edgeR(k + 1), 0), at(k + 1, edgeL(k + 1), 0), at(k, edgeL(k), 0), c(k), c(k + 1), c(k + 1), c(k),
+                        mt(k), mt(k + 1), mt(k + 1), mt(k));
         }
         for (size_t k = 0; k + 1 < m && lod < 2; ++k) {
             lats(k, l0);
@@ -354,7 +361,10 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
             for (int i = 0; i + 1 < kB; ++i) {
                 if (l0[i + 1] - l0[i] < 1e-4 && l1[i + 1] - l1[i] < 1e-4) continue;
                 const uint32_t c0 = bandCol(k, l0[i], l0[i + 1]), c1 = bandCol(k + 1, l1[i], l1[i + 1]);
-                B.quad4(at(k, l0[i], 0), at(k + 1, l1[i], 0), at(k + 1, l1[i + 1], 0), at(k, l0[i + 1], 0), c0, c1, c1, c0);
+                // (its material: paved to the track's gravel with the dirt, as its colour)
+                const double d0 = r.dirtAt(ss[k]), d1 = r.dirtAt(ss[k + 1]);
+                const uint32_t m0 = matOf(1.0 - d0, d0), m1 = matOf(1.0 - d1, d1);
+                B.quad4(at(k, l0[i], 0), at(k + 1, l1[i], 0), at(k + 1, l1[i + 1], 0), at(k, l0[i + 1], 0), c0, c1, c1, c0, m0, m1, m1, m0);
             }
         }
     }
@@ -422,7 +432,48 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
                         else if (same(o.b[k], a0) && same(o.b[k + 1], a1)) a0 = o.a[k], a1 = o.a[k + 1], used[j] = 1, grew = true;
                     }
                 }
-                B.quad(a0, b0, b1, a1, c);
+                if (qs[i]->paint == Paint::GrassMedian) {  // (the tunnel's median floor: concrete)
+                    const MatScope ms(B, kMatBrushed);
+                    B.quad(a0, b0, b1, a1, c);
+                } else if (c == asphalt) {
+                    const MatScope ms(B, kMatAsphalt);
+                    B.quad(a0, b0, b1, a1, c);
+                } else {
+                    // A shoulder: a blend band (0.4 m in) on a side against the lanes' asphalt (a ragged edge, road.frag).
+                    auto lanesBy = [&](const P3& p0, const P3& p1) {
+                        for (size_t j = 0; j < qs.size(); ++j) {
+                            if (!drawn(j) || colOf(*qs[j]) != asphalt) continue;
+                            const RoadSurface::Strip& o = *qs[j];
+                            if ((same(o.a[k], p0) && same(o.a[k + 1], p1)) || (same(o.b[k], p0) && same(o.b[k + 1], p1))) return true;
+                        }
+                        return false;
+                    };
+                    // ... and (on the ground) one 0.3 m in from the paved edge, from the roadside gravel.
+                    auto atEdge = [&](const P3& p0, const P3& p1) {  // (open: no paved strip beside, on the ground, not into a gore)
+                        if (S[k].kind != kGround || S[k + 1].kind != kGround) return false;
+                        for (size_t j = 0; j < qs.size(); ++j) {
+                            if (!drawn(j) || qs[j] == qs[i]) continue;
+                            const RoadSurface::Strip& o = *qs[j];
+                            if ((same(o.a[k], p0) && same(o.a[k + 1], p1)) || (same(o.b[k], p0) && same(o.b[k + 1], p1))) return false;
+                        }
+                        for (int e = 0; e < 2; ++e) {
+                            if (!Sf.gored[e == 0 ? 1 : 0][k]) continue;
+                            const P3 q0 = at(k, e == 0 ? edgeL(k) : edgeR(k), 0);
+                            if (std::abs(q0.x - p0.x) + std::abs(q0.y - p0.y) < 0.05) return false;
+                        }
+                        return true;
+                    };
+                    const double wd = 0.5 * (std::hypot(b0.x - a0.x, b0.y - a0.y) + std::hypot(b1.x - a1.x, b1.y - a1.y));
+                    auto side = [&](const P3& p0, const P3& p1, uint32_t& kn, uint32_t& mn) {  // (the band's width there, of the strip's; 0 none)
+                        if (wd <= 1e-3) return 0.0;
+                        if (lanesBy(p0, p1)) return kn = asphalt, mn = kMatAsphalt, std::min(0.4 / wd, 0.45);
+                        if (atEdge(p0, p1)) return kn = gravel, mn = kMatGravel, std::min(0.3 / wd, 0.3);
+                        return 0.0;
+                    };
+                    uint32_t ka = 0, kb = 0, ma = 0, mb = 0;
+                    const double wa = side(a0, a1, ka, ma), wb = side(b0, b1, kb, mb);
+                    B.bandedQuad2(a0, b0, b1, a1, wa, ka, ma, wb, kb, mb, c, kMatAsphalt);
+                }
                 if (qs[i]->paint == Paint::GrassMedian)  // (the tunnel's median floor: its steps up to the shoulders)
                     for (const auto& [p0, p1] : {std::pair{a0, a1}, std::pair{b0, b1}})
                         B.quad(p0, p1, {p1.x, p1.y, p1.z + 0.15}, {p0.x, p0.y, p0.z + 0.15}, c);
@@ -431,6 +482,7 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
     }
     for (size_t k = 0; k + 1 < m; ++k) {
         if (!Sf.barrier[k] || gapSeg[k]) continue;
+        const MatScope ms(B, kMatConcreteFlat);  // (precast)
         B.quad(at(k, -0.3, 0), at(k, -0.25, 0.85), at(k + 1, -0.25, 0.85), at(k + 1, -0.3, 0), concrete);
         B.quad(at(k, 0.3, 0), at(k, 0.25, 0.85), at(k + 1, 0.25, 0.85), at(k + 1, 0.3, 0), concrete);
         B.quad(at(k, -0.25, 0.85), at(k, 0.25, 0.85), at(k + 1, 0.25, 0.85), at(k + 1, -0.25, 0.85), concrete);
@@ -441,7 +493,7 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
     // light fading out past the mouth). Each quad's station: walked to from the last one's.
     if (!tubes.empty()) {
         size_t k = 0;
-        for (size_t v = deckV0; v + 96 <= B.out.size(); v += 96) {
+        for (size_t v = deckV0; v + 6 * kVtxBytes <= B.out.size(); v += 6 * kVtxBytes) {
             float p[3];
             std::memcpy(p, B.out.data() + v, 12);
             const double x = p[0] + B.ox, y = p[1] + B.oy;
@@ -455,7 +507,7 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
             while (k > 0 && d2(k - 1) < d2(k)) --k;
             if (toTunnel[k] > 0.0) continue;
             for (size_t i = 0; i < 6; ++i) {
-                uint8_t& a = B.out[v + 16 * i + 15];
+                uint8_t& a = B.out[v + kVtxBytes * i + 15];
                 if (a == 255) a = 254;
             }
         }
@@ -528,8 +580,10 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
         for (size_t k = 0; k + 1 < m; ++k) {
             if (!tunnelSeg(k)) continue;
             const std::vector<SP>&a = secs[k], &b = secs[k + 1];
-            for (size_t i = 0; i + 1 < a.size() && lod < 2; ++i)
+            for (size_t i = 0; i + 1 < a.size() && lod < 2; ++i) {  // (concrete but the tiles, lamps and fans)
+                const MatScope ms(B, a[i].c == tile || a[i].c == lamp || a[i].c == fan ? 0u : a[i].c == walk ? kMatBrushed : kMatConcreteFlat);
                 B.quad(at(k, a[i].l, a[i].dz), at(k + 1, b[i].l, b[i].dz), at(k + 1, b[i + 1].l, b[i + 1].dz), at(k, a[i + 1].l, a[i + 1].dz), a[i].c);
+            }
             // (Solid: the walkways' kerbs, the walls up to the crown, half a metre thick.)
             {
                 const size_t iR = 2, iL = a.size() - 3;
@@ -538,8 +592,16 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
                 B.solid(at(k, 0.5 * (a.back().l + a[iL].l), 0), at(k + 1, 0.5 * (b.back().l + b[iL].l), 0), std::abs(a.back().l - a[iL].l), a[1].dz);
                 B.solid(at(k, a[iR].l - 0.25, 0), at(k + 1, b[iR].l - 0.25, 0), 0.5, crown);
                 B.solid(at(k, a[iL].l + 0.25, 0), at(k + 1, b[iL].l + 0.25, 0), 0.5, crown);
+                // The vault's top, wall to wall: the ground over it has holes for the tube
+                // (physics.cpp), so a slab from the crown up to where the cover puts the
+                // ground (earthworks.cpp coverTunnels: 0.7 m of shell, then 1 m at the
+                // portal to 4 m 60 m in), for a car on the hill above, and a roof inside.
+                const double cover = 0.7 + 1.0 + 3.0 * smoothstep(0.0, 60.0, 0.5 * (toMouth[k] + toMouth[k + 1]));
+                const double mid = 0.5 * (a[iL].l + a[iR].l), midB = 0.5 * (b[iL].l + b[iR].l);
+                B.solid(at(k, mid, crown), at(k + 1, midB, crown), std::abs(a[iL].l - a[iR].l) + 1.0, cover);
             }
             if (toMouth[k] < 45.0) {  // the shell: walls and vault 0.7 m out, from the ground up
+                const MatScope ms(B, country ? 0u : kMatBoard);
                 const std::vector<SP> oa = inset(a, -0.7), ob = inset(b, -0.7);
                 for (size_t i = 2; i + 3 < a.size(); ++i)  // (skip the walkways)
                     B.quad(at(k, oa[i].l, oa[i].dz), at(k + 1, ob[i].l, ob[i].dz), at(k + 1, ob[i + 1].l, ob[i + 1].dz), at(k, oa[i + 1].l, oa[i + 1].dz),
@@ -602,14 +664,25 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
 
     // Gravel verges sloping from the paved edges down into the ground (on
     // ground only; not where a gore takes over the edge).
+    // (Its first half a blend band from the paved edge's colour, a ragged edge: road.frag.)
+    auto pavedAt = [&](size_t k, const P3& p) {  // (the strip with an edge there: its colour; else the shoulder's)
+        for (const RoadSurface::Strip& q : Sf.strips) {
+            if (k >= q.on.size() || !q.on[k] || q.paint == Paint::GrassMedian) continue;
+            for (const P3& o : {q.a[k], q.b[k]})
+                if (std::abs(o.x - p.x) + std::abs(o.y - p.y) < 0.05) return q.paint == Paint::Asphalt ? asphalt : shoulder;
+        }
+        return shoulder;
+    };
     for (size_t k = 0; k + 1 < m && lod < 2; ++k) {
         if (bridgeSeg(k) || S[k].kind == kTunnel || S[k + 1].kind == kTunnel) continue;
         for (int e = 0; e < 2; ++e) {
             if (Sf.gored[e == 0 ? 1 : 0][k]) continue;
             const double sg = e == 0 ? 1.0 : -1.0;
             auto E = [&](size_t q) { return e == 0 ? edgeL(q) : edgeR(q); };
-            B.quad(at(k, E(k), 0), at(k, E(k) + sg * kVergeWidth, -kVergeDrop), at(k + 1, E(k + 1) + sg * kVergeWidth, -kVergeDrop),
-                   at(k + 1, E(k + 1), 0), gravel);
+            const P3 top0 = at(k, E(k), 0), top1 = at(k + 1, E(k + 1), 0);
+            const bool dirt = r.dirtAt(ss[k]) > 0.5f;  // (a dirt track's verge: already its gravel)
+            B.bandedQuad(top0, at(k, E(k) + sg * kVergeWidth, -kVergeDrop), at(k + 1, E(k + 1) + sg * kVergeWidth, -kVergeDrop), top1, 0.5,
+                         dirt ? gravel : pavedAt(k, top0), dirt ? kMatGravel : kMatAsphalt, gravel, kMatGravel);
         }
     }
 
@@ -682,6 +755,7 @@ void buildRoadRange(const Road& r, const Terrain& T, Builder& B, double s0, doub
 void buildAbutments(const Road& r, const Terrain& T, Builder& B, double s0, double s1, const Stamp& st) {
     if (st.pts.size() < 2) return;
     const uint32_t concrete = col(176, 176, 170), concreteDark = col(150, 150, 145);
+    const MatScope ms(B, kMatBoard);  // (walls, wings and portals: poured, board-formed; the stone ones take its grain too)
     size_t i0, i1;
     drawRange(r, i0, i1);
     auto wallAt = [&](double s) {
@@ -711,7 +785,7 @@ void buildAbutments(const Road& r, const Terrain& T, Builder& B, double s0, doub
                 Builder& B;
                 size_t v0;
                 bool tunnel;
-                ~Tally() { if (!tunnel) B.bridgeVerts += (B.out.size() - v0) / 16; }
+                ~Tally() { if (!tunnel) B.bridgeVerts += (B.out.size() - v0) / kVtxBytes; }
             };
             const long knT = (long)(i0 + k) + toward;
             const Tally tally{B, B.out.size(), knT >= 0 && knT < (long)r.kind.size() && r.kind[knT] == kTunnel};
@@ -903,7 +977,10 @@ void buildGore(const Gore& g, const Terrain& T, Builder& B) {
         else B.quad(a, b, c, d, cl);
     };
     const uint32_t fill = std::getenv("RG_DEBUG_GORE") ? col(255, 0, 0) : asphalt;
-    for (size_t k = 0; k + 1 < G.a.size(); ++k) up(G.a[k], G.a[k + 1], G.b[k + 1], G.b[k], fill);
+    {
+        const MatScope ms(B, kMatAsphalt);
+        for (size_t k = 0; k + 1 < G.a.size(); ++k) up(G.a[k], G.a[k + 1], G.b[k + 1], G.b[k], fill);
+    }
     paintLines(G.lines, B, col(235, 235, 235), col(230, 190, 50));
 
     // The nose: between the two shoulders' outer edges where they part, a
@@ -955,6 +1032,7 @@ void buildGore(const Gore& g, const Terrain& T, Builder& B) {
     {
         const P3 ea{pa.x - ra[0].face.x * 0.35, pa.y - ra[0].face.y * 0.35, ra[0].p.z + 0.17},
             eb{pb.x - rb[0].face.x * 0.35, pb.y - rb[0].face.y * 0.35, rb[0].p.z + 0.17};
+        const MatScope ms(B, kMatGravel);
         up(ea, eb, {eb.x + away.x * 2.0, eb.y + away.y * 2.0, eb.z - 1.6}, {ea.x + away.x * 2.0, ea.y + away.y * 2.0, ea.z - 1.6},
            col(128, 120, 104));
     }
@@ -974,7 +1052,7 @@ void buildGore(const Gore& g, const Terrain& T, Builder& B) {
 
 void buildRoad(const Road& r, const Terrain& T, const Earthworks& ew, Builder& B, const Claims& claims, const Stamp& st,
                const std::vector<Gore>& gores, const std::vector<SignLeg>& legs, const std::vector<ExitSign>& exits, std::vector<uint8_t>& signPanels,
-               int lod) {
+               int lod, std::vector<Prop>* props = nullptr) {
     if (r.pts.size() < 2) return;
     const std::vector<GoreSpan> spans = goreSpans(r, gores);
     const auto ranges = drawnRanges(r, claims);
@@ -982,7 +1060,12 @@ void buildRoad(const Road& r, const Terrain& T, const Earthworks& ew, Builder& B
         buildRoadRange(r, T, B, s0, s1, spans, lod);
         buildAbutments(r, T, B, s0, s1, st);
     }
-    buildRoadSigns(r, T, ew, st, ranges, spans, gores, legs, exits, B, signPanels, lod);
+    buildRoadSigns(r, T, ew, st, ranges, spans, gores, legs, exits, B, signPanels, lod, props);
+    if (props && lod == 0) {
+        std::vector<double> mouths;
+        for (const SignLeg& l : legs) mouths.push_back(l.g.mouthStation);
+        buildCones(r, EdgeKeyHash{}(r.key), ranges, spans, gores, mouths, *props);
+    }
     for (const Gore& g : gores)
         if (g.a == &r) buildGore(g, T, B);
 }
@@ -1134,7 +1217,8 @@ void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T
     const double rIsl = ix.family == kIxRoundabout ? ix.ringRadius - ix.ringWidth : 0.0;
     const bool hole = rIsl > kApron + 1.0;
     const double rHole = rIsl - 1.0;
-    auto vx = [&](V2 p) { B.vert(P(p, 0), C(p)); };
+    const uint32_t padMat = ix.dirt ? kMatGravel : kMatAsphalt;  // (a dirt T: the track's)
+    auto vx = [&](V2 p) { B.vert(P(p, 0), C(p), padMat); };
     auto emit = [&](auto&& self, V2 a, V2 b, V2 c) -> void {
         if (!hole) { vx(a), vx(b), vx(c); return; }
         const double da = dist(a, ix.pos), db = dist(b, ix.pos), dc = dist(c, ix.pos);
@@ -1160,6 +1244,7 @@ void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T
     // A line of width w along a polyline.
     auto polyLine = [&](const std::vector<V2>& p, double w, double dz, uint32_t c) {
         if (ix.dirt) return;  // (no paint on a dirt T)
+        const MatScope ms(B, kMatPaint);
         for (size_t k = 0; k + 1 < p.size(); ++k) {
             const V2 d = normalize(p[k + 1] - p[k]), n{-d.y * w * 0.5, d.x * w * 0.5};
             B.quad(P(p[k] - n, dz), P(p[k + 1] - n, dz), P(p[k + 1] + n, dz), P(p[k] + n, dz), c);
@@ -1173,15 +1258,24 @@ void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T
             if (L < 1e-9) continue;
             for (double d0 = std::floor(acc / kDashPeriod) * kDashPeriod; d0 < acc + L; d0 += kDashPeriod) {
                 const double u0 = std::max(d0, acc) - acc, u1 = std::min(d0 + kDashOn, acc + L) - acc;
-                if (u1 > u0 + 1e-6) polyLine({lerp(p[k], p[k + 1], u0 / L), lerp(p[k], p[k + 1], u1 / L)}, 0.15, 0.03, c);
+                if (u1 > u0 + 1e-6) polyLine({lerp(p[k], p[k + 1], u0 / L), lerp(p[k], p[k + 1], u1 / L)}, kLineNarrow, 0.03, c);
             }
             acc += L;
         }
     };
     for (const IxEdge& e : ix.edges) {
-        for (size_t k = 0; k + 1 < e.outer.size(); ++k)
-            B.quad(P(e.outer[k], 0), P(e.outer[k + 1], 0), P(e.lane[k + 1], 0), P(e.lane[k], 0), shoulder);
-        polyLine(e.line, 0.15, 0.03, white);
+        // (a blend band 0.4 m in from the lane edge: from the pad's asphalt there, a ragged edge)
+        for (size_t k = 0; k + 1 < e.outer.size(); ++k) {
+            const double wd = 0.5 * (dist(e.outer[k], e.lane[k]) + dist(e.outer[k + 1], e.lane[k + 1]));
+            const double f = wd > 1e-3 && !ix.dirt ? std::min(0.4 / wd, 0.45) : 0.0;
+            if (f > 0)  // (the same winding as the quad below: lane k, outer k, outer k + 1, lane k + 1)
+                B.bandedQuad(P(e.lane[k], 0), P(e.outer[k], 0), P(e.outer[k + 1], 0), P(e.lane[k + 1], 0), f, C((e.lane[k] + e.lane[k + 1]) * 0.5), padMat,
+                             shoulder, padMat);
+            else
+                B.quad4(P(e.outer[k], 0), P(e.outer[k + 1], 0), P(e.lane[k + 1], 0), P(e.lane[k], 0), shoulder, shoulder, shoulder, shoulder, padMat,
+                        padMat, padMat, padMat);
+        }
+        polyLine(e.line, kLineNarrow, 0.03, white);
         // Gravel verge outward from the paved edge (the edge runs with the
         // pavement on its left).
         const size_t n = e.outer.size();
@@ -1191,18 +1285,19 @@ void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T
             vo[k] = e.outer[k] + V2{d.y, -d.x} * kVergeWidth;
         }
         for (size_t k = 0; k + 1 < n; ++k)
-            B.quad(P(e.outer[k], 0), P(vo[k], -kVergeDrop), P(vo[k + 1], -kVergeDrop), P(e.outer[k + 1], 0), col(128, 120, 104));
+            B.bandedQuad(P(e.outer[k], 0), P(vo[k], -kVergeDrop), P(vo[k + 1], -kVergeDrop), P(e.outer[k + 1], 0), 0.5, shoulder, padMat, col(128, 120, 104),
+                         kMatGravel);
     }
     if (ix.through.size() >= 2) {
         if (ix.throughDouble) {
             std::vector<V2> l(ix.through.size()), r(ix.through.size());
             for (size_t k = 0; k < ix.through.size(); ++k) {
                 const V2 d = normalize(ix.through[std::min(k + 1, ix.through.size() - 1)] - ix.through[k > 0 ? k - 1 : 0]);
-                l[k] = ix.through[k] + V2{-d.y, d.x} * 0.12;
-                r[k] = ix.through[k] - V2{-d.y, d.x} * 0.12;
+                l[k] = ix.through[k] + V2{-d.y, d.x} * (0.5 * (kLineNarrow + kDoubleGap));
+                r[k] = ix.through[k] - V2{-d.y, d.x} * (0.5 * (kLineNarrow + kDoubleGap));
             }
-            polyLine(l, 0.12, 0.03, yellow);
-            polyLine(r, 0.12, 0.03, yellow);
+            polyLine(l, kLineNarrow, 0.03, yellow);
+            polyLine(r, kLineNarrow, 0.03, yellow);
         } else {
             dashedPoly(ix.through, yellow);
         }
@@ -1221,13 +1316,25 @@ void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T
             polyLine({a, b}, 0.45, 0.035, white);
             continue;
         }
-        const double L = dist(a, b);  // dashed: 0.6 on, 0.4 off
-        for (double u = 0; u < L; u += 1.0) polyLine({lerp(a, b, u / L), lerp(a, b, std::min(1.0, (u + 0.6) / L))}, 0.3, 0.035, white);
+        // A yield line (MUTCD 3B.16): a row of triangles pointing at the
+        // traffic coming up to it, 18 in across, 27 in long, 6 in apart.
+        if (ix.dirt) continue;
+        const MatScope ms(B, kMatPaint);
+        const double L = dist(a, b), base = 0.457, len = 0.686, gap = 0.152;
+        const int n = std::max(1, (int)((L + gap) / (base + gap)));
+        const double u0 = 0.5 * (L - (n * base + (n - 1) * gap));
+        const V2 d = (b - a) * (1.0 / std::max(L, 1e-9));
+        for (int t = 0; t < n; ++t) {
+            const V2 p0 = a + d * (u0 + t * (base + gap)), p1 = p0 + d * base, tip = (p0 + p1) * 0.5 + g.dir * len;  // (dir: away from the junction, toward who comes)
+            if (cross(p1 - p0, tip - p0) > 0) B.tri(P(p0, 0.035), P(p1, 0.035), P(tip, 0.035), white);
+            else B.tri(P(p0, 0.035), P(tip, 0.035), P(p1, 0.035), white);
+        }
     }
     // On a deck (st.deck): the slab under the surface, its edge, a barrier
     // along the pavement's edges (not across the mouths), and columns down
     // to the ground, clear of the road carried through it (its own bridge
     // holds that strip up).
+    const MatScope concreteMs(B, kMatConcreteFlat);  // (from here: the deck, the walls, kerbs and islands; their tops brushed)
     if (st.deck) {
         const uint32_t cSoffit = col(150, 150, 146), cEdge = col(178, 178, 172), cBarrier = col(198, 198, 192), cPier = col(172, 170, 162);
         constexpr double kSlab = 1.1;
@@ -1318,8 +1425,11 @@ void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T
             const double ta = Z(a) + 0.9, tb = Z(b) + 0.9;
             const double ba = std::min(natAt(face(a, 0.3)), Z(a)) - 14.0, bb = std::min(natAt(face(b, 0.3)), Z(b)) - 14.0;
             const V2 oa = face(a, 0.3), ob = face(b, 0.3), ia = face(a, -0.4), ib = face(b, -0.4);
+            const MatScope wallMs(B, kMatBoard);
             B.quad({oa.x, oa.y, ba}, {ob.x, ob.y, bb}, {ob.x, ob.y, tb}, {oa.x, oa.y, ta}, cDark);                       // outer face
+            B.mat = kMatBrushed;
             B.quad({oa.x, oa.y, ta}, {ob.x, ob.y, tb}, {ib.x, ib.y, tb}, {ia.x, ia.y, ta}, concrete);                    // top
+            B.mat = kMatBoard;
             B.quad({ia.x, ia.y, ta}, {ib.x, ib.y, tb}, {ib.x, ib.y, Z(b) - 0.05}, {ia.x, ia.y, Z(a) - 0.05}, concrete);  // inner face
         }
     }
@@ -1330,7 +1440,9 @@ void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T
         m = m * (1.0 / poly.size());
         for (size_t k = 0; k < poly.size(); ++k) {
             const V2 a = poly[k], b = poly[(k + 1) % poly.size()];
+            B.mat = kMatBrushed;
             B.tri(P(m, h), P(a, h), P(b, h), topc);
+            B.mat = kMatConcreteFlat;
             B.quad(P(a, 0.01), P(b, 0.01), P(b, h), P(a, h), concrete);
         }
     };
@@ -1345,10 +1457,13 @@ void buildIntersection(const Intersection& ix, const Stamp& st, const Terrain& T
             const V2 u0{std::cos(a0), std::sin(a0)}, u1{std::cos(a1), std::sin(a1)};
             const V2 p0 = o + u0 * rIsl, p1 = o + u1 * rIsl, q0 = o + u0 * rA, q1 = o + u1 * rA;
             B.quad(P(p0, 0.01), P(p1, 0.01), P(p1, kApronTop), P(p0, kApronTop), concrete);            // the kerb's face
+            B.mat = kMatBrushed;
             B.quad(P(p0, kApronTop), P(p1, kApronTop), P(q1, kApronTop), P(q0, kApronTop), apron);  // the apron
+            B.mat = kMatConcreteFlat;
             B.quad(P(q0, kApronTop), P(q1, kApronTop), P(q1, -0.3), P(q0, -0.3), concrete);        // its inner edge, into the ground
         }
     }
+    B.mat = 0;
     if (B.lamps) buildSignals(ix, st, B, *B.lamps);  // (the signals: signals.hpp)
 }
 
@@ -1578,16 +1693,12 @@ bool View3D::makeCanopyTexture() {
     return canopyCol_ && canopyNrm_;
 }
 
-// The grass ground texture's diffuse and normal maps, mipmapped, and a
-// wrapping trilinear sampler for them. False if a file is missing (then
-// 1 x 1 stand-ins, so the terrain shader always has its textures bound).
-bool View3D::loadGroundTextures() {
-    const std::string dir = std::string(RG_ASSET_DIR) + "/textures/grass/";
-    Image diff, nrm;
-    // The maps by role, whatever the files are called: the first file whose
-    // name has one of the keys (case ignored), preferring earlier keys. A
-    // normal map as a PNG before an EXR: EXRs are often DWAA compressed,
-    // which tinyexr can't read (ffmpeg -i x.exr -pix_fmt rgb48be x.png).
+// A ground texture's maps in dir by role, whatever the files are called:
+// the first file whose name has one of the keys (case ignored), preferring
+// earlier keys. A normal map as a PNG before an EXR: EXRs are often DWAA
+// compressed, which tinyexr can't read (ffmpeg -i x.exr -pix_fmt rgb48be x.png).
+// False (and 1 x 1 stand-ins) if one's missing or unreadable.
+static bool loadMaps(const std::string& dir, const char* what, Image& diff, Image& nrm) {
     std::vector<std::string> files;
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator(dir, ec))
@@ -1608,28 +1719,57 @@ bool View3D::loadGroundTextures() {
                 }
         return std::string();
     };
-    const std::string diffFile = find({"basecolor", "base_color", "albedo", "diff", "color", "col"}, {".jpg", ".jpeg", ".png", ".exr"});
+    // (the normal map first: a colour map's keys can be in its name too, "asphalt_normal")
     const std::string nrmFile = find({"normal", "nor_gl", "nrm", "nor"}, {".png", ".jpg", ".jpeg", ".exr"});
-    std::printf("ground texture: %s, %s\n", diffFile.empty() ? "(no colour map)" : diffFile.c_str() + dir.size(),
+    std::string diffFile = find({"basecolor", "base_color", "albedo", "diff", "color", "col"}, {".jpg", ".jpeg", ".png", ".exr"});
+    if (diffFile.empty())  // (else the one image that isn't the normal map: "asphalt.jpg")
+        for (const std::string& f : files) {
+            const std::string l = lower(f);
+            if (dir + f != nrmFile && (l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".png"))) { diffFile = dir + f; break; }
+        }
+    std::printf("%s texture: %s, %s\n", what, diffFile.empty() ? "(no colour map)" : diffFile.c_str() + dir.size(),
                 nrmFile.empty() ? "(no normal map)" : nrmFile.c_str() + dir.size());
-    const bool ok = !diffFile.empty() && !nrmFile.empty() && loadImage(diffFile, diff) && loadImage(nrmFile, nrm);
-    if (!ok) {
-        diff = Image{1, 1, 4, {0.5f, 0.5f, 0.5f, 1.0f}};
+    const bool ok = !diffFile.empty() && loadImage(diffFile, diff);
+    if (!ok) diff = Image{1, 1, 4, {0.5f, 0.5f, 0.5f, 1.0f}};
+    if (!ok || nrmFile.empty() || !loadImage(nrmFile, nrm)) {  // (a colour map without its normals: flat)
+        if (ok) std::fprintf(stderr, "%s texture: no normal map read, flat\n", what);
         nrm = Image{1, 1, 4, {0.5f, 0.5f, 1.0f, 1.0f}};
     }
+    return ok;
+}
+// Its colour map's mean (rgb, as stored).
+static void meanOf(const Image& diff, float out[3]) {
     double sum[3] = {0, 0, 0};
     for (size_t i = 0; i < diff.px.size(); i += diff.channels)
         for (int k = 0; k < 3; ++k) sum[k] += diff.px[i + std::min(k, diff.channels - 1)];
-    for (int k = 0; k < 3; ++k) grassMean_[k] = (float)(sum[k] / ((double)diff.w * diff.h));
-    auto make = [&](const Image& img, MapKind kind) {
-        const uint32_t w = (uint32_t)img.w, h = (uint32_t)img.h;
-        SDL_GPUTexture* t = gpu_->texture(w, h, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, SDL_GPU_SAMPLECOUNT_1,
-                                          mipLevels(std::max(w, h)));
-        if (t) uploadMipmapped(*gpu_, t, w, h, 0, img, kind);
-        return t;
-    };
-    grassDiff_ = make(diff, MapKind::Color);
-    grassNrm_ = make(nrm, MapKind::Normal);
+    for (int k = 0; k < 3; ++k) out[k] = (float)(sum[k] / ((double)diff.w * diff.h));
+}
+static SDL_GPUTexture* mipped(Gpu& gpu, const Image& img, MapKind kind) {
+    const uint32_t w = (uint32_t)img.w, h = (uint32_t)img.h;
+    SDL_GPUTexture* t = gpu.texture(w, h, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, SDL_GPU_SAMPLECOUNT_1,
+                                    mipLevels(std::max(w, h)));
+    if (t) uploadMipmapped(gpu, t, w, h, 0, img, kind);
+    return t;
+}
+
+// The grass ground texture's diffuse and normal maps, mipmapped, and a
+// wrapping trilinear sampler for them. False if a file is missing (then
+// 1 x 1 stand-ins, so the terrain shader always has its textures bound).
+// Then the roads' asphalt and gravel (assets/textures/asphalt, gravel; road.frag, terrain.frag's gravel).
+bool View3D::loadGroundTextures() {
+    Image diff, nrm;
+    const bool ok = loadMaps(std::string(RG_ASSET_DIR) + "/textures/grass/", "ground", diff, nrm);
+    meanOf(diff, grassMean_);
+    grassDiff_ = mipped(*gpu_, diff, MapKind::Color);
+    grassNrm_ = mipped(*gpu_, nrm, MapKind::Normal);
+    for (int k = 0; k < kSurfaces; ++k) {
+        static const char* kName[kSurfaces] = {"asphalt", "gravel", "rock", "forest", "concrete", "concrete_flat", "concrete_brushed"};
+        Image d, n;
+        surfaceOk_[k] = loadMaps(std::string(RG_ASSET_DIR) + "/textures/" + kName[k] + "/", kName[k], d, n);
+        meanOf(d, surfaceMean_[k]);
+        surfaceDiff_[k] = mipped(*gpu_, d, MapKind::Color);
+        surfaceNrm_[k] = mipped(*gpu_, n, MapKind::Normal);
+    }
     SDL_GPUSamplerCreateInfo si{};
     si.min_filter = si.mag_filter = SDL_GPU_FILTER_LINEAR;
     si.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
@@ -1711,7 +1851,8 @@ bool View3D::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount
         {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0},  {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12},
         {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, 16},  {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 20},
         {4, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0},  {5, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16},
-        {6, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 32}, {7, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 48}};
+        {6, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 32}, {7, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 48},
+        {8, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 64}};
     trafficPipe_ = pipeline(gpu, "trafficmodel.vert", "road.frag:CAR", sizeof(CarVertex), trafficAt, colorFormat, samples, false, false, false,
                             false, sizeof(TrafficInst));
     {  // the driven car's model: lit as the roads (road.frag's CAR: its lights), its motion
@@ -1727,11 +1868,13 @@ bool View3D::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount
     trafficMotionPipe_ = pipeline(gpu, "trafficmodel.vert:MOTION", "motion.frag", sizeof(CarVertex), trafficAt,
                                   SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_SAMPLECOUNT_1, false, false, false, true, sizeof(TrafficInst));
     // (their shadows on the ground, moving with them)
-    roadPipe_ = pipeline(gpu, "road.vert", "road.frag", 16,
-                         {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12}}, colorFormat,
+    roadPipe_ = pipeline(gpu, "road.vert", "road.frag", kVtxBytes,
+                         {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12},
+                          {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 16}}, colorFormat,
                          samples);
-    roadWirePipe_ = pipeline(gpu, "road.vert", "road.frag", 16,
-                             {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12}}, colorFormat,
+    roadWirePipe_ = pipeline(gpu, "road.vert", "road.frag", kVtxBytes,
+                             {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12},
+                          {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 16}}, colorFormat,
                              samples, true);
     powerWirePipe_ = pipeline(gpu, "wire.vert", "wire.frag", sizeof(WireVtx),
                               {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 12},
@@ -1753,13 +1896,15 @@ bool View3D::init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount
                                            {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12},
                                             {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, 16}, {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 20},
                                             {4, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0}, {5, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16},
-                                            {6, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 32}, {7, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 48}},
+                                            {6, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 32}, {7, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 48},
+                                            {8, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 64}},
                                            sizeof(TrafficInst));
         carModelShadowPipe_ = depthPipeline(gpu, "carmodel.vert:SHADOW", "shadow.frag", sizeof(CarVertex),
                                             {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12},
                                              {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, 16}, {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 20}});
-        roadShadowPipe_ = depthPipeline(gpu, "road.vert:SHADOW", "shadow.frag", 16,
-                                        {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12}});
+        roadShadowPipe_ = depthPipeline(gpu, "road.vert:SHADOW", "shadow.frag", kVtxBytes,
+                                        {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 12},
+                                         {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 16}});
         signShadowPipe_ = depthPipeline(gpu, "sign.vert:SHADOW", "shadow.frag", sizeof(SignVtx),
                                         {{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0}, {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_USHORT2_NORM, 12},
                                          {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_BYTE4_NORM, 16}});
@@ -1849,6 +1994,11 @@ void View3D::shutdown() {
     clampLinear_ = nullptr;
     for (SDL_GPUTexture* t : {grassDiff_, grassNrm_, canopyCol_, canopyNrm_})
         if (t) SDL_ReleaseGPUTexture(d, t);
+    for (int k = 0; k < kSurfaces; ++k) {
+        if (surfaceDiff_[k]) SDL_ReleaseGPUTexture(d, surfaceDiff_[k]);
+        if (surfaceNrm_[k]) SDL_ReleaseGPUTexture(d, surfaceNrm_[k]);
+        surfaceDiff_[k] = surfaceNrm_[k] = nullptr;
+    }
     if (repeat_) SDL_ReleaseGPUSampler(d, repeat_);
     if (repeatPlain_) SDL_ReleaseGPUSampler(d, repeatPlain_);
     if (nearest_) SDL_ReleaseGPUSampler(d, nearest_);
@@ -1941,6 +2091,8 @@ void View3D::reset(bool terrain) {
     ++stampGen_;
     stampJobs_.clear();
     roadLods_.clear();
+    for (auto& [k, rp] : props_) releaseProps(rp);
+    props_.clear();
     stampsInflight_ = 0;
     polesInflight_ = 0;
 }
@@ -2051,7 +2203,7 @@ void View3D::buildLanesMesh() {
         }
     }
     if (lanesMesh_.vb) gpu_->releaseBuffer(lanesMesh_.vb), lanesMesh_.vb = nullptr;
-    lanesMesh_.count = (uint32_t)(data.size() / 16);
+    lanesMesh_.count = (uint32_t)(data.size() / kVtxBytes);
     if (!lanesMesh_.count) return;
     lanesMesh_.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
     gpu_->uploadBuffer(lanesMesh_.vb, data.data(), (uint32_t)data.size());
@@ -2071,6 +2223,7 @@ void View3D::buildLanesMesh() {
 void View3D::buildArrowsMesh() {
     std::vector<uint8_t> data;
     Builder B{data, cam.xy.x, cam.xy.y};
+    B.mat = kMatPaint;
     constexpr double R = 1500.0, kStretch = 2.5, kShort = 5.0, kLong = 2.4 * kStretch;
     const uint32_t white = col(235, 235, 235);
     // Each road lane's turns (bit 0 left, 1 straight, 2 right), what they wait for, its junction.
@@ -2139,7 +2292,7 @@ void View3D::buildArrowsMesh() {
         }
     }
     if (arrowsMesh_.vb) gpu_->releaseBuffer(arrowsMesh_.vb), arrowsMesh_.vb = nullptr;
-    arrowsMesh_.count = (uint32_t)(data.size() / 16);
+    arrowsMesh_.count = (uint32_t)(data.size() / kVtxBytes);
     if (!arrowsMesh_.count) return;
     arrowsMesh_.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
     gpu_->uploadBuffer(arrowsMesh_.vb, data.data(), (uint32_t)data.size());
@@ -2156,14 +2309,46 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
 
     // Camera: view (rotation only; everything is camera-relative) and an
     // infinite reversed-Z projection.
+    // (In the cockpit: the camera at the driver's eyes, where the car is
+    // drawn this frame, turned and rolled with it, the head's motion on top.)
+    double roll = 0;
+    nearZ_ = 0.5;
+    {
+        PartPose pp[5];
+        if (cockpit && cabin_.ok && carModelOk_ && phys_ && phys_->carPoses(pp)) {
+            const PartPose& B = pp[0];
+            auto toWorld = [&](const double p[3], double o[3]) {
+                for (int r = 0; r < 3; ++r) o[r] = B.r[r * 3] * p[0] + B.r[r * 3 + 1] * p[1] + B.r[r * 3 + 2] * p[2];
+            };
+            const double e[3] = {cabin_.eye[0] + cockpitHead[0], cabin_.eye[1] + cockpitHead[1], cabin_.eye[2] + cockpitHead[2]};
+            const double down = 0.10 + cockpitHead[3];  // (looking a little down the road, over the bonnet)
+            const double fm[3] = {0, -std::sin(down), std::cos(down)}, um[3] = {0, std::cos(down), std::sin(down)};
+            double ew[3], fw[3], uw[3];
+            toWorld(e, ew), toWorld(fm, fw), toWorld(um, uw);
+            cam.xy = {ew[0] + B.t[0], ew[1] + B.t[1]}, cam.z = ew[2] + B.t[2];
+            cam.yaw = std::atan2(fw[1], fw[0]), cam.pitch = std::asin(std::clamp(fw[2], -1.0, 1.0));
+            // (the roll: the car's up against the level camera's, about the view)
+            const double cp0 = std::cos(cam.pitch), sp0 = std::sin(cam.pitch), cy0 = std::cos(cam.yaw), sy0 = std::sin(cam.yaw);
+            const double r0[3] = {sy0, -cy0, 0}, u0[3] = {-sp0 * cy0, -sp0 * sy0, cp0};
+            roll = std::atan2(uw[0] * r0[0] + uw[1] * r0[1] + uw[2] * r0[2], uw[0] * u0[0] + uw[1] * u0[1] + uw[2] * u0[2]) + cockpitHead[4];
+            nearZ_ = 0.04;  // (the wheel's ~0.5 m off)
+        }
+    }
     const double cp = std::cos(cam.pitch), sp = std::sin(cam.pitch), cy = std::cos(cam.yaw), sy = std::sin(cam.yaw);
     const double f[3] = {cp * cy, cp * sy, sp};
     double r[3] = {f[1], -f[0], 0};  // forward x up
     const double rl = std::sqrt(r[0] * r[0] + r[1] * r[1]);
     r[0] /= rl;
     r[1] /= rl;
-    const double u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
-    const double near = 0.5, fy = 1.0 / std::tan(cam.fovY * 0.5), fx = fy / aspect;
+    double u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+    if (roll != 0) {
+        const double c = std::cos(roll), s = std::sin(roll);
+        for (int k = 0; k < 3; ++k) {
+            const double rk = r[k], uk = u[k];
+            r[k] = rk * c - uk * s, u[k] = uk * c + rk * s;
+        }
+    }
+    const double near = nearZ_, fy = 1.0 / std::tan(cam.fovY * 0.5), fx = fy / aspect;
     // Row-major view-projection: rows of P * V.
     double M[4][4] = {
         {fx * r[0], fx * r[1], fx * r[2], 0},
@@ -2367,7 +2552,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 setSolids(key, std::move(sol));
                 gpu_->releaseBuffer(m.vb);
                 m.vb = nullptr;
-                m.count = (uint32_t)(data.size() / 16);
+                m.count = (uint32_t)(data.size() / kVtxBytes);
                 if (m.count) {
                     m.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
                     gpu_->uploadBuffer(m.vb, data.data(), (uint32_t)data.size());
@@ -2457,9 +2642,24 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                                 g.b->isRamp ? "ramp" : g.b->roadClass == kFreeway ? "fwy" : "road", g.bSide, g.bEdge);
             goresSig_ = h;
             portals_.clear();
+            tunnelSegs_.clear();
             for (const Road* r : rs) {
                 if (!r->finalized || r->roadZ.size() != r->pts.size()) continue;
                 const size_t n = r->kind.size();
+                for (size_t k = 0; k + 1 < n; ++k) {  // (a tunnel's samples, and the step out to each mouth)
+                    if (r->kind[k] != kTunnel && r->kind[k + 1] != kTunnel) continue;
+                    auto mid = [&](size_t i, double& z, double& hw) {
+                        const double s = i * r->step;
+                        const Sta q = staAt(*r, s);
+                        const double EL = r->xs.pavedEdge(1, s), ER = -r->xs.pavedEdge(0, s), m = 0.5 * (EL + ER);
+                        z = q.z - q.bank * m, hw = 0.5 * (EL - ER) + 2.0;
+                        return q.p + q.n * m;
+                    };
+                    TunnelSeg sg;
+                    double ha, hb;
+                    sg.a = mid(k, sg.za, ha), sg.b = mid(k + 1, sg.zb, hb), sg.hw = std::max(ha, hb);
+                    tunnelSegs_.push_back(sg);
+                }
                 for (size_t k = 0; k + 1 < n; ++k) {
                     const bool in = r->kind[k] == kGround && r->kind[k + 1] == kTunnel, out = r->kind[k] == kTunnel && r->kind[k + 1] == kGround;
                     if (!in && !out) continue;
@@ -2514,6 +2714,10 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
         for (const Intersection& ix : intersections)
             h = hashCombine(h, (uint64_t)std::llround(ix.pos.x * 10) ^ ((uint64_t)std::llround(ix.pos.y * 10) << 20) ^ ix.legs.size());
         // (On a worker, from copies of the roads: each copied again only when it changes.)
+        // (and the junctions' pads, as their stamps come in: the paths lie on them)
+        std::vector<std::shared_ptr<const Stamp>> pads(intersections.size());
+        for (size_t k = 0; k < intersections.size(); ++k)
+            if (auto it = stamps_.find((1ull << 62) | k); it != stamps_.end()) pads[k] = it->second, h = hashCombine(h, it->second->serial);
         lanesWant_ = h;
         if (h != lanesSig_ && !lanesInflight_ && frame_ >= lanesBuilt_ + 30) {
             std::vector<std::shared_ptr<const Road>> rs;
@@ -2525,11 +2729,13 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 rs.push_back(c.second);
             }
             lanesSig_ = h, lanesBuilt_ = frame_, lanesInflight_ = true;
-            workers.submit([this, rs = std::move(rs), ixs = intersections] {
+            workers.submit([this, rs = std::move(rs), ixs = intersections, pads = std::move(pads)] {
                 const auto t0 = std::chrono::steady_clock::now();
                 std::vector<const Road*> ptrs;
                 for (const auto& r : rs) ptrs.push_back(r.get());
                 auto g = std::make_shared<LaneGraph>(buildLaneGraph(ptrs, ixs));
+                const double moved = drapeOnPads(*g, pads);
+                if (std::getenv("RG_LANES")) std::printf("lanes: junction paths onto their pads: moved up to %.2f m\n", moved);
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 std::lock_guard lk(mx_);
                 lanesDone_ = std::move(g), lanesMs_ = ms;
@@ -2707,14 +2913,16 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 Builder B{data, rb.lo.x, rb.lo.y};
                 std::vector<Builder::Solid> sol;
                 if (physOn && lod == 0) B.solids = &sol;
-                buildRoad(rd, T, earthworks, B, cl, *L.st, gores_, legs, exits, panels, lod);
+                std::vector<Prop> props;
+                buildRoad(rd, T, earthworks, B, cl, *L.st, gores_, legs, exits, panels, lod, lod == 0 ? &props : nullptr);
+                if (lod == 0) setProps(rr.key, std::move(props));
                 if (pk != kNoPoles) {
                     buildPoles(*L.poles, B, lod);
                     buildWires(*L.poles, wires, B.ox, B.oy, lod);
                 }
                 if (fk && L.fences) buildFences(*L.fences, B, lod);
                 if (lod == 0) setSolids(hashCombine(rr.key, 0x5011Dull), std::move(sol));
-                cutIntoCells(data, 16, 48, B.ox, B.oy, [&](uint64_t ck) { return meshKey(lod, ck); }, L.cells[lod], 0);
+                cutIntoCells(data, kVtxBytes, 3 * kVtxBytes, B.ox, B.oy, [&](uint64_t ck) { return meshKey(lod, ck); }, L.cells[lod], 0);
                 cutIntoCells(wires, sizeof(WireVtx), 6 * sizeof(WireVtx), B.ox, B.oy, [&](uint64_t ck) { return wireKey(lod, ck); }, L.wcells[lod], 1);
                 cutIntoCells(panels, sizeof(SignVtx), 3 * sizeof(SignVtx), B.ox, B.oy, [&](uint64_t ck) { return signKey(lod, ck); }, L.scells[lod], 2);
                 L.builtSig[lod] = ms;
@@ -2770,6 +2978,17 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 roadTris_ += show->count / 3;
                 any = true;
             }
+            // Its props standing (with the full detail's cells: drawn as its signs were).
+            if (auto pit = props_.find(rr.key); pit != props_.end() && L.builtSig[0] != 0)
+                for (auto& [ck, pc] : pit->second.cells) {
+                    if (lodAt(cellD2(ck)) != 0) continue;
+                    const Mesh& pm = pc.post.vb ? pc.post : pc.panel;
+                    if (!pm.vb || !seenOrCasts(planes, pm.bounds.lo.x - cam.xy.x, pm.bounds.lo.y - cam.xy.y, pm.zmin - 1 - cam.z,
+                                               pm.bounds.hi.x - cam.xy.x, pm.bounds.hi.y - cam.xy.y, pm.zmax + 1 - cam.z))
+                        continue;
+                    if (pc.post.vb) drawList_.push_back(&pc.post), roadTris_ += pc.post.count / 3;
+                    if (pc.panel.vb) signList_.push_back(&pc.panel), roadTris_ += pc.panel.count / 3;
+                }
             roadsDrawn_ += any;
         }();
         // Its bridges, each its own mesh at a detail for its distance:
@@ -2810,7 +3029,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
                 if (want == 0) setSolids(base, std::move(sol));
                 gpu_->releaseBuffer(m.vb);
                 m.vb = nullptr;
-                m.count = (uint32_t)(data.size() / 16);
+                m.count = (uint32_t)(data.size() / kVtxBytes);
                 if (m.count) {
                     m.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
                     gpu_->uploadBuffer(m.vb, data.data(), (uint32_t)data.size());
@@ -2871,10 +3090,14 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
     if (showLanes && lanesMesh_.vb) drawList_.push_back(&lanesMesh_);
     if (laneArrows && arrowsMesh_.vb) drawList_.push_back(&arrowsMesh_);
     if (solidsMesh_.vb) drawList_.push_back(&solidsMesh_);
+    if (looseDirty_) buildLoose();
+    if (loosePost_.vb) drawList_.push_back(&loosePost_);
+    if (loosePanel_.vb) signList_.push_back(&loosePanel_);
     crushPrints(carBoxes);
     // (the model's parts: this frame's poses, last frame's kept for the motion)
     std::memcpy(lastCarPose_, carPose_, sizeof carPose_);
     lastCarPosed_ = carPosed_;
+    lastSteerShown_ = steerNow_, steerNow_ = steerShown;
     carPosed_ = carModelOk_ && phys_ && phys_->carPoses(carPose_);
     std::memcpy(carPoseCam_, lastCam_, sizeof carPoseCam_);  // (the camera last frame: lastCam_ is this frame's by the drawing)
     if (!carPosed_) lastCarPosed_ = false;
@@ -2916,7 +3139,7 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
             B.quad(q[0], q[1], q[5], q[4], shade(k, 0.85)), B.quad(q[2], q[3], q[7], q[6], k);          // back, front
             B.quad(q[0], q[2], q[6], q[4], shade(k, 0.95)), B.quad(q[1], q[3], q[7], q[5], shade(k, 0.95));  // sides
         }
-        carMesh_.count = (uint32_t)(data.size() / 16);
+        carMesh_.count = (uint32_t)(data.size() / kVtxBytes);
         carMesh_.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
         gpu_->uploadBuffer(carMesh_.vb, data.data(), (uint32_t)data.size());
         carMesh_.ox = B.ox, carMesh_.oy = B.oy;
@@ -3099,8 +3322,11 @@ void View3D::update(const Terrain& T, Workers& workers, uint64_t frame, double a
 
     for (auto it = sigs_.begin(); it != sigs_.end();)  // (roads gone, or moved in memory)
         it = it->second.used + 600 < frame_ ? sigs_.erase(it) : std::next(it);
-    for (auto it = roadLods_.begin(); it != roadLods_.end();)  // (its meshes go with it: they're touched together)
-        it = it->second.lastSeen + 600 < frame_ ? roadLods_.erase(it) : std::next(it);
+    for (auto it = roadLods_.begin(); it != roadLods_.end();) {  // (its meshes go with it: they're touched together)
+        if (it->second.lastSeen + 600 >= frame_) { ++it; continue; }
+        if (auto p = props_.find(it->first); p != props_.end()) releaseProps(p->second), props_.erase(p);
+        it = roadLods_.erase(it);
+    }
     for (auto it = meshes_.begin(); it != meshes_.end();) {
         if (it->second.lastSeen + 600 < frame_) {
             gpu_->releaseBuffer(it->second.vb), gpu_->releaseBuffer(it->second.lampVb);
@@ -3142,6 +3368,20 @@ void View3D::updateTrees(const double planes[6][4], const float wind[4]) {
             // (none free: the cell kept without its trees, not asked for again; the farthest are asked last)
             if (c.slot >= 0) trees.upload(c.slot, r.trees);
             c.count = c.slot >= 0 ? (uint32_t)r.trees.size() : 0;
+            // (The trunks: a box each, for the car; as thick as the tree's size, 6 m up from under the ground.)
+            if (physOn) {
+                std::vector<Builder::Solid> sol;
+                if (c.slot >= 0) {
+                    sol.reserve(r.trees.size());
+                    const double ox = (double)r.x * kTreeCell, oy = (double)r.y * kTreeCell;
+                    for (const TreeInst& t : r.trees) {
+                        const double s = ((t.packed >> 16) & 255u) * (2.0 / 255.0), w = std::clamp(0.35 * s, 0.25, 0.6);
+                        const double x = ox + t.x, y = oy + t.y, z = t.z - 0.5;
+                        sol.push_back({{x - 0.5 * w, y, z}, {x + 0.5 * w, y, z}, (float)w, 6.0f});
+                    }
+                }
+                setSolids(hashCombine(k, 0x77EEull), std::move(sol));
+            }
             c.zmin = r.zmin, c.zmax = r.zmax;
             c.stale = dirty || r.sig != treeSig_;
         }
@@ -3166,6 +3406,7 @@ void View3D::updateTrees(const double planes[6][4], const float wind[4]) {
         if (cellDist2(x, y) > (reach + 2 * kTreeCell) * (reach + 2 * kTreeCell)) {
             if (it->second.slot >= 0) treeFreeSlots_.push_back(it->second.slot);
             treeNat_.erase(it->first);
+            if (physOn) setSolids(hashCombine(it->first, 0x77EEull), {});
             it = treeCells_.erase(it);
         } else {
             ++it;
@@ -3409,7 +3650,7 @@ void View3D::drawCasters(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, con
             SDL_DrawGPUPrimitives(pass, m->count, 1, 0, 0);
         }
     }
-    if (trafficCount_ && trafficShadowPipe_) SDL_BindGPUGraphicsPipeline(pass, trafficShadowPipe_), drawTraffic(pass, nullptr);
+    if (trafficCount_ && trafficShadowPipe_) SDL_BindGPUGraphicsPipeline(pass, trafficShadowPipe_), drawTraffic(cmd, pass, nullptr);
     if (carPosed_ && carModelShadowPipe_ && !castingHeadlights_) drawCarModel(cmd, pass, carModelShadowPipe_, true);
     trees.drawShadow(cmd, pass, viewProj, twoPlanes, faceCamera, reach);
 }
@@ -3489,7 +3730,7 @@ void View3D::renderMotion(SDL_GPUCommandBuffer* cmd) {
         SDL_BindGPUGraphicsPipeline(rp, trafficMotionPipe_);
         SDL_BindGPUFragmentSamplers(rp, 0, &tb, 1);
         SDL_PushGPUVertexUniformData(cmd, 0, &u, sizeof u);
-        drawTraffic(rp, nullptr);
+        drawTraffic(cmd, rp, nullptr);
     }
     if (carPosed_ && carModelMotionPipe_ && sceneDist_) {  // (the driven car's model: its own motion)
         struct { float vp[16], flat[16], prev[16], sun[4]; } u{};
@@ -3548,6 +3789,12 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
     }
     trees.canopyShape(fu.canopy);
     trees.canopyColor(fr.canopyCol);
+    for (int k = 0; k < kSurfaces; ++k) {
+        static constexpr float kRepeat[kSurfaces] = {2.048f, 2.56f, 8.192f, 1.0f, 4.096f, 4.096f, 2.048f};  // (the forest floor's: the grass's, terrain.frag)
+        for (int c = 0; c < 3; ++c) fr.surf[k][c] = surfaceMean_[k][c];
+        fr.surf[k][3] = surfaceOk_[k] ? kRepeat[k] : 0.0f;  // (0: off)
+    }
+    fr.surfMore[0] = (float)cam.z, fr.surfMore[1] = fr.surfMore[2] = fr.surfMore[3] = 0;
     fr.canopyMore[0] = std::max(1.0f, trees.p.crownSize), fr.canopyMore[1] = std::clamp(trees.p.crownContrast, 0.0f, 1.0f);
     fr.params[0] = (float)(1.0 / (viewDistance * 0.75));  // fog thickens toward the view distance
     fr.params[2] = wireframe ? 1.0f : 0.0f;
@@ -3648,6 +3895,8 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
     };
     const SDL_GPUTextureSamplerBinding coverTex[4] = {{cover_, clampLinear_}, {slope_, clampLinear_}, {canopyCol_, repeat_}, {canopyNrm_, repeat_}};
     const SDL_GPUTextureSamplerBinding maskTex{grass.masks() ? grass.masks() : cover_, clampLinear_};  // (binding 9)
+    SDL_GPUTextureSamplerBinding surfaceTex[2 * kSurfaces];  // (each: colour, normals)
+    for (int k = 0; k < kSurfaces; ++k) surfaceTex[2 * k] = {surfaceDiff_[k], repeat_}, surfaceTex[2 * k + 1] = {surfaceNrm_[k], repeatPlain_};
     // (--profile: the pass ended and begun again between the things in it; the frame's uniforms pushed again)
     auto split = [&](const char* n) {
         if (!profSplit) return;
@@ -3664,6 +3913,7 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
         SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 4);
         SDL_BindGPUFragmentSamplers(pass, 7, shadowMaps, 2);
         SDL_BindGPUFragmentSamplers(pass, 9, &maskTex, 1);
+        SDL_BindGPUFragmentSamplers(pass, 10, surfaceTex + 2, 6);  // (the gravel by the roads, rock, the forest floor)
         drawNodes(false, fineG, coarseG);
     } else {
         SDL_BindGPUGraphicsPipeline(pass, terrainFastPipe_);
@@ -3671,12 +3921,14 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
         SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 4);
         SDL_BindGPUFragmentSamplers(pass, 7, shadowMaps, 2);
         SDL_BindGPUFragmentSamplers(pass, 9, &maskTex, 1);
+        SDL_BindGPUFragmentSamplers(pass, 10, surfaceTex + 2, 6);  // (the gravel by the roads, rock, the forest floor)
         drawNodes(false, fineG, coarseG, 0);
         SDL_BindGPUGraphicsPipeline(pass, terrainPipe_);
         bindGround();
         SDL_BindGPUFragmentSamplers(pass, 3, coverTex, 4);
         SDL_BindGPUFragmentSamplers(pass, 7, shadowMaps, 2);
         SDL_BindGPUFragmentSamplers(pass, 9, &maskTex, 1);
+        SDL_BindGPUFragmentSamplers(pass, 10, surfaceTex + 2, 6);  // (the gravel by the roads, rock, the forest floor)
         drawNodes(false, fineG, coarseG, 1);
     }
 
@@ -3684,6 +3936,8 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
     SDL_BindGPUGraphicsPipeline(pass, wireframe && roadWirePipe_ ? roadWirePipe_ : roadPipe_);
     bindGround();  // (a dirt track's grass)
     SDL_BindGPUFragmentSamplers(pass, 3, shadowMaps, 2);
+    SDL_BindGPUFragmentSamplers(pass, 5, surfaceTex, 4);       // (asphalt, gravel)
+    SDL_BindGPUFragmentSamplers(pass, 9, surfaceTex + 8, 6);   // (the concretes)
     for (const Mesh* m : drawList_) {
         ObjU ou{{(float)(m->ox - cam.xy.x), (float)(m->oy - cam.xy.y), (float)(-cam.z), 0}};
         SDL_PushGPUVertexUniformData(cmd, 1, &ou, sizeof(ou));
@@ -3695,7 +3949,7 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
         SDL_BindGPUGraphicsPipeline(pass, trafficPipe_);
         bindGround();
         SDL_BindGPUFragmentSamplers(pass, 3, shadowMaps, 2);
-        drawTraffic(pass, nullptr);
+        drawTraffic(cmd, pass, nullptr);
     }
     if (carPosed_ && carModelPipe_ && !wireframe) {
         SDL_BindGPUGraphicsPipeline(pass, carModelPipe_);
@@ -3750,7 +4004,7 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
     // far mountain, behind a near one.
     if (!wireframe) {
         sky.draw(cmd, pass, skyF_, skyR_, skyU_, cam.xy.x, cam.xy.y, cam.z, viewPixelsH);
-        sky.drawClouds(cmd, pass, skyF_, skyR_, skyU_, cam.xy.x, cam.xy.y, cam.z, viewPixelsH, 0.5);
+        sky.drawClouds(cmd, pass, skyF_, skyR_, skyU_, cam.xy.x, cam.xy.y, cam.z, viewPixelsH, nearZ_);
     }
     // The opaque pass ends (its colour and distances resolved for the water to read); the see-through one begins.
     endOpaque();
@@ -3790,7 +4044,7 @@ void View3D::render(SDL_GPUCommandBuffer*& cmd, SDL_GPURenderPass* pass, const s
     pass = beginSeeThrough();
     if (!pass) return;
     // The driven car's reflections, over it (carrefl.frag: as the water's, traced through the opaque pass).
-    if (carPosed_ && carReflPipe_ && carReflections && sceneColor_ && sceneDist_ && !wireframe) {
+    if (carPosed_ && carReflPipe_ && carReflections && sceneColor_ && sceneDist_ && !wireframe && !cockpitOn()) {  // (the cockpit: over the cabin, not under it)
         pushFrame();
         struct { float vp[16], fog[4], p[4]; } ru{};
         std::memcpy(ru.vp, viewProj_, sizeof ru.vp);
@@ -3855,6 +4109,177 @@ bool insidePoly(const std::vector<V2>& poly, V2 p) {
 uint64_t physKey(int64_t x, int64_t y) { return ((uint64_t)(uint32_t)(int32_t)x << 32) | (uint32_t)(int32_t)y; }
 }  // namespace
 
+void View3D::releaseProps(RoadProps& rp) {
+    for (auto& [ck, pc] : rp.cells) {
+        if (pc.post.vb) gpu_->releaseBuffer(pc.post.vb);
+        if (pc.panel.vb) gpu_->releaseBuffer(pc.panel.vb);
+    }
+    rp.cells.clear();
+}
+
+void View3D::propCells(RoadProps& rp, uint64_t onlyCell, bool all) {
+    constexpr double C = kRoadCell;
+    auto cellOf = [&](const Prop& p) { return ((uint64_t)(uint32_t)(int32_t)std::floor(p.x / C) << 32) | (uint32_t)(int32_t)std::floor(p.y / C); };
+    struct Data { std::vector<uint8_t> v, pn; double ox, oy; };
+    std::unordered_map<uint64_t, Data> data;
+    for (const Prop& p : rp.props) {
+        const uint64_t ck = cellOf(p);
+        if (!all && ck != onlyCell) continue;
+        Data& d = data[ck];
+        if (d.v.empty() && d.pn.empty()) d.ox = (int32_t)(uint32_t)(ck >> 32) * C, d.oy = (int32_t)(uint32_t)ck * C;
+        if (loose_.count(p.id)) continue;
+        double R[9];
+        standingFrame(p, R);
+        placeProp(p, R, p.x, p.y, p.z, d.ox, d.oy, d.v, d.pn);
+    }
+    if (all) releaseProps(rp);
+    auto make = [&](Mesh& m, const std::vector<uint8_t>& b, size_t stride, double ox, double oy) {
+        if (m.vb) gpu_->releaseBuffer(m.vb), m.vb = nullptr;
+        m.count = (uint32_t)(b.size() / stride);
+        if (!m.count) return;
+        m.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)b.size());
+        gpu_->uploadBuffer(m.vb, b.data(), (uint32_t)b.size());
+        m.ox = ox, m.oy = oy;
+        Box bb;
+        double z0 = 1e30, z1 = -1e30;
+        for (size_t q = 0; q + stride <= b.size(); q += stride) {
+            float v[3];
+            std::memcpy(v, b.data() + q, 12);
+            bb.add(V2{ox + v[0], oy + v[1]});
+            z0 = std::min(z0, (double)v[2]), z1 = std::max(z1, (double)v[2]);
+        }
+        m.bounds = bb, m.zmin = z0, m.zmax = z1, m.lastSeen = frame_;
+    };
+    for (auto& [ck, d] : data) {
+        PropCell& pc = rp.cells[ck];
+        make(pc.post, d.v, kVtxBytes, d.ox, d.oy);
+        make(pc.panel, d.pn, sizeof(SignVtx), d.ox, d.oy);
+        // (the post's mesh carries the cell's bounds for its culling: both, then)
+        if (pc.post.vb && pc.panel.vb) {
+            pc.post.bounds.add(pc.panel.bounds.lo), pc.post.bounds.add(pc.panel.bounds.hi);
+            pc.post.zmin = std::min(pc.post.zmin, pc.panel.zmin), pc.post.zmax = std::max(pc.post.zmax, pc.panel.zmax);
+        }
+    }
+}
+
+void View3D::setProps(uint64_t road, std::vector<Prop>&& v) {
+    // (its standing props' bodies go: made again where they are now)
+    for (auto it = propBodies_.begin(); it != propBodies_.end();)
+        if (it->second.road == road) phys_->removeBody(it->second.body), it = propBodies_.erase(it);
+        else ++it;
+    RoadProps& rp = props_[road];
+    rp.props = std::move(v);
+    rp.bounds = Box{};
+    for (Prop& p : rp.props) {
+        p.id = hashCombine(road, hashCombine((uint64_t)std::llround(p.x * 10), (uint64_t)std::llround(p.y * 10)));
+        rp.bounds.add(V2{p.x, p.y});
+    }
+    propCells(rp, 0, true);
+    static const bool list = std::getenv("RG_PROPS") != nullptr;  // (debugging: where they stand)
+    if (list)
+        for (const Prop& p : rp.props) std::printf("prop %s at %.1f %.1f %.1f\n", p.panels.empty() ? (p.boxes.size() && p.boxes[0].mass > 5 ? "drum" : "post") : "sign", p.x, p.y, p.z);
+}
+
+void View3D::updateProps() {
+    if (!phys_) return;
+    if (!physOn || !phys_->hasCar()) {
+        for (auto& [id, b] : propBodies_) phys_->removeBody(b.body);
+        propBodies_.clear();
+        for (auto& [id, lp] : loose_)
+            if (lp.body >= 0) phys_->removeBody(lp.body), lp.body = -1;
+        return;
+    }
+    const PhysVec car = phys_->carPosition();
+    auto d2 = [&](double x, double y) { return (x - car.x) * (x - car.x) + (y - car.y) * (y - car.y); };
+    // Bodies for the standing props near the car (asleep, sat on the ground
+    // as the physics has it), let go of further off.
+    if (frame_ % 8 == 0) {
+        constexpr double kNear = 45.0, kFar = 70.0;
+        for (auto& [rk, rp] : props_) {
+            if (rp.props.empty() || !rp.bounds.expanded(kNear).contains(V2{car.x, car.y})) continue;
+            for (size_t i = 0; i < rp.props.size(); ++i) {
+                const Prop& p = rp.props[i];
+                if (d2(p.x, p.y) > kNear * kNear || propBodies_.count(p.id) || loose_.count(p.id)) continue;
+                double g;
+                if (!phys_->groundBelow(p.x, p.y, p.z + p.base + 1.5, 4.0, g)) continue;  // (its ground not in yet)
+                const double dz = g + 0.004 - (p.z + p.base);
+                const int b = phys_->addProp({p.x, p.y, p.z + dz}, p.yaw, p.boxes);
+                if (b >= 0) propBodies_[p.id] = {b, rk, i};
+            }
+        }
+        for (auto it = propBodies_.begin(); it != propBodies_.end();) {
+            const PhysVec at = phys_->position(it->second.body);
+            if (d2(at.x, at.y) > kFar * kFar) phys_->removeBody(it->second.body), it = propBodies_.erase(it);
+            else ++it;
+        }
+    }
+    // Hit (awake, and moved off where it stood): loose from now on; its standing mesh without it.
+    for (auto it = propBodies_.begin(); it != propBodies_.end();) {
+        double R[9];
+        PhysVec f;
+        auto rp = props_.find(it->second.road);
+        if (!phys_->propPose(it->second.body, R, f) || rp == props_.end()) { ++it; continue; }
+        const Prop& p = rp->second.props[it->second.index];
+        double R0[9];
+        standingFrame(p, R0);
+        const double moved = std::hypot(f.x - p.x, f.y - p.y), tilt = 1.0 - R[8];
+        if (moved < 0.03 && tilt < 0.002) { ++it; continue; }
+        // The small ones (no panels: drums, posts) thrown clear of the car, ahead and to the side it was hit on, tumbling.
+        if (p.panels.empty()) {
+            const double sp = std::abs(phys_->carSpeed()), yw = phys_->carYaw();
+            if (sp > 2.0) {
+                const double fx = std::cos(yw), fy = std::sin(yw);
+                double sx = f.x - car.x, sy = f.y - car.y;
+                const double ahead = sx * fx + sy * fy;
+                sx -= ahead * fx, sy -= ahead * fy;  // (its side of the car)
+                const double sl = std::max(1e-6, std::hypot(sx, sy));
+                sx /= sl, sy /= sl;
+                const double h = (double)(p.id & 0xffff) / 65535.0 - 0.5;
+                phys_->setVelocity(it->second.body, {fx * sp * 1.15 + sx * sp * 0.35, fy * sp * 1.15 + sy * sp * 0.35, std::min(6.0, 0.3 * sp)},
+                                   {-fy * sp * 0.6 + h, fx * sp * 0.6 - h, h * 4.0});
+            }
+        }
+        LooseProp& lp = loose_[p.id];
+        lp.p = p, lp.body = it->second.body;
+        std::memcpy(lp.R, R, sizeof R);
+        lp.foot[0] = f.x, lp.foot[1] = f.y, lp.foot[2] = f.z;
+        constexpr double C = kRoadCell;
+        propCells(rp->second, ((uint64_t)(uint32_t)(int32_t)std::floor(p.x / C) << 32) | (uint32_t)(int32_t)std::floor(p.y / C), false);
+        looseDirty_ = true;
+        it = propBodies_.erase(it);
+    }
+    // The loose ones moving: where they are; let go of (left lying) once well behind.
+    for (auto& [id, lp] : loose_) {
+        if (lp.body < 0) continue;
+        PhysVec f;
+        if (phys_->propPose(lp.body, lp.R, f)) lp.foot[0] = f.x, lp.foot[1] = f.y, lp.foot[2] = f.z, looseDirty_ = true;
+        if (d2(lp.foot[0], lp.foot[1]) > 90.0 * 90.0) phys_->removeBody(lp.body), lp.body = -1;
+    }
+}
+
+// The loose props as they lie (or fly), one mesh (and one of panels) round the camera.
+void View3D::buildLoose() {
+    looseDirty_ = false;
+    std::vector<uint8_t> v, pn;
+    const double ox = std::floor(cam.xy.x), oy = std::floor(cam.xy.y);
+    for (const auto& [id, lp] : loose_) {
+        if ((lp.foot[0] - cam.xy.x) * (lp.foot[0] - cam.xy.x) + (lp.foot[1] - cam.xy.y) * (lp.foot[1] - cam.xy.y) > 800.0 * 800.0) continue;
+        placeProp(lp.p, lp.R, lp.foot[0], lp.foot[1], lp.foot[2], ox, oy, v, pn);
+    }
+    auto make = [&](Mesh& m, const std::vector<uint8_t>& b) {
+        if (m.vb) gpu_->releaseBuffer(m.vb), m.vb = nullptr;
+        m.count = (uint32_t)(b.size() / (&m == &loosePost_ ? kVtxBytes : sizeof(SignVtx)));
+        if (!m.count) return;
+        m.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)b.size());
+        gpu_->uploadBuffer(m.vb, b.data(), (uint32_t)b.size());
+        m.ox = ox, m.oy = oy;
+        m.bounds = Box{{ox - 820, oy - 820}, {ox + 820, oy + 820}};
+        m.zmin = -1e4, m.zmax = 1e4;
+    };
+    make(loosePost_, v);
+    make(loosePanel_, pn);
+}
+
 void View3D::setSolids(uint64_t group, std::vector<Builder::Solid>&& v) {
     if (!physOn) return;
     auto& g = solids_[group];
@@ -3877,6 +4302,8 @@ void View3D::updatePhysics(const Terrain& T, Workers& workers, V2 focus, const s
         if (!carName.empty() && carName != "box") {
             carModelOk_ = loadCarModel(carName, carModel_) && !carModel_.verts.empty();
             if (carModelOk_) {
+                carBodyVerts_ = (uint32_t)carModel_.verts.size();  // (the cabin after: drawn only in the cockpit view)
+                buildInterior(carName, carModel_, cabin_);
                 const uint32_t bytes = (uint32_t)(carModel_.verts.size() * sizeof(CarVertex));
                 carModelVb_ = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, bytes);
                 gpu_->uploadBuffer(carModelVb_, carModel_.verts.data(), bytes);
@@ -3970,7 +4397,7 @@ void View3D::updatePhysics(const Terrain& T, Workers& workers, V2 focus, const s
                 }
             }
         if (solidsMesh_.vb) gpu_->releaseBuffer(solidsMesh_.vb), solidsMesh_.vb = nullptr;
-        solidsMesh_.count = (uint32_t)(data.size() / 16);
+        solidsMesh_.count = (uint32_t)(data.size() / kVtxBytes);
         if (solidsMesh_.count) {
             solidsMesh_.vb = gpu_->buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (uint32_t)data.size());
             gpu_->uploadBuffer(solidsMesh_.vb, data.data(), (uint32_t)data.size());
@@ -4002,6 +4429,7 @@ void View3D::updatePhysics(const Terrain& T, Workers& workers, V2 focus, const s
             });
         }
     // (Checked once everything round has been quiet a while: the roads come in over many frames.)
+    updateProps();
     physQuiet_ = pendingMeshes() == 0 && !stamps_.empty() ? physQuiet_ + 1 : 0;
     if (std::getenv("RG_PHYS") && !physChecked_ && physQuiet_ > 240) physChecked_ = true, checkPhysics(focus, roads, ixs);
 }
@@ -4166,6 +4594,9 @@ void View3D::buildTrafficMesh() {
         K.cabinFront = S.cabinFront, K.cabinRear = S.cabinRear, K.cabinInset = S.halfW - S.cabinHalfW;
         K.frontAxle = S.frontAxle, K.rearAxle = S.rearAxle, K.track = S.trackFront + S.trackRear, K.wheelR = S.wheelR;
         trafficLamp_[k][0] = 0.5f * (m.lamps[0][2] + m.lamps[1][2]), trafficLamp_[k][1] = 0.5f * (m.lamps[0][1] + m.lamps[1][1]);
+        for (int w = 0; w < 4; ++w)  // (its x left, y up, z forward: to x forward, y left, z up)
+            trafficWheels_[k][w][0] = m.wheelAt[w][2], trafficWheels_[k][w][1] = m.wheelAt[w][0], trafficWheels_[k][w][2] = m.wheelAt[w][1],
+            trafficWheels_[k][w][3] = S.wheelR;
         const bool repaint = std::string_view(K.name) != "police" && std::string_view(K.name) != "armor";
         const size_t near = m.verts.size() / 3;
         for (int l = 0; l < 2; ++l) {
@@ -4460,6 +4891,7 @@ void View3D::updateTraffic() {
         t.paint[0] = (float)(c.paint & 255) / 255.0f, t.paint[1] = (float)((c.paint >> 8) & 255) / 255.0f, t.paint[2] = (float)((c.paint >> 16) & 255) / 255.0f;
         t.paint[3] = (float)c.pitch;
         t.tilt[0] = (float)c.roll, t.tilt[1] = (float)c.proll, t.tilt[2] = (float)c.ppitch, t.tilt[3] = lightOf(c.x, c.y, c.z);
+        t.wheel[0] = (float)c.spin, t.wheel[1] = (float)c.steer, t.wheel[2] = (float)(c.spin - (prev ? c.dSpin : 0.0)), t.wheel[3] = (float)(prev ? c.psteer : c.steer);
         inst[start[group(c.kind, c.x, c.y, c.z)]++] = t;
         if (headlights.lit()) {  // (the nearest: kept sorted; at night, or while the driven car's lights are on in a tunnel)
             const double d = std::hypot(c.x - cam.xy.x, c.y - cam.xy.y, c.z - cam.z);
@@ -4503,7 +4935,17 @@ void View3D::updateTraffic() {
 }
 
 double View3D::tunnelDepth(double x, double y, double z) const {
-    if (!T_ || T_->height(x, y) < z + 3.0) return 0.0;
+    bool inside = false;
+    for (const TunnelSeg& s : tunnelSegs_) {
+        if (x < std::min(s.a.x, s.b.x) - s.hw || x > std::max(s.a.x, s.b.x) + s.hw || y < std::min(s.a.y, s.b.y) - s.hw ||
+            y > std::max(s.a.y, s.b.y) + s.hw)
+            continue;
+        const double dx = s.b.x - s.a.x, dy = s.b.y - s.a.y, L2 = std::max(1e-9, dx * dx + dy * dy);
+        const double t = std::clamp(((x - s.a.x) * dx + (y - s.a.y) * dy) / L2, 0.0, 1.0);
+        const double px = s.a.x + dx * t - x, py = s.a.y + dy * t - y, zr = s.za + (s.zb - s.za) * t;
+        if (px * px + py * py <= s.hw * s.hw && z > zr - 3.0 && z < zr + 9.0) { inside = true; break; }
+    }
+    if (!inside) return 0.0;
     double in = 1.0;
     for (const Portal& p : portals_) {
         const double dx = x - p.c.x, dy = y - p.c.y;
@@ -4536,24 +4978,47 @@ void View3D::carPartsU(CarPartsU& u, bool shadow) const {
         mat(carPose_[i], now, u.cur[i]);
         mat(prev ? lastCarPose_[i] : carPose_[i], prev ? then : now, u.prev[i]);
     }
-    u.info[0] = headlights.lit() ? 1.0f : 0.0f, u.info[1] = (float)gCurveK, u.info[2] = carTunnel_, u.info[3] = 0;
+    // The steering wheel (part 5): the body's pose, turned about its column by the steering.
+    auto wheel = [&](const PartPose& body, double angle) {
+        const double c[3] = {cabin_.wheelC[0], cabin_.wheelC[1], cabin_.wheelC[2]};
+        const double ax[3] = {cabin_.wheelAxis[0], cabin_.wheelAxis[1], cabin_.wheelAxis[2]};
+        const double cs = std::cos(angle), sn = std::sin(angle), t = 1 - cs;
+        const double R[9] = {t * ax[0] * ax[0] + cs,         t * ax[0] * ax[1] - sn * ax[2], t * ax[0] * ax[2] + sn * ax[1],
+                             t * ax[0] * ax[1] + sn * ax[2], t * ax[1] * ax[1] + cs,         t * ax[1] * ax[2] - sn * ax[0],
+                             t * ax[0] * ax[2] - sn * ax[1], t * ax[1] * ax[2] + sn * ax[0], t * ax[2] * ax[2] + cs};
+        PartPose p;
+        double off[3];  // c - R c (the turn about the wheel's centre), in the model's frame
+        for (int r = 0; r < 3; ++r) off[r] = c[r] - (R[r * 3] * c[0] + R[r * 3 + 1] * c[1] + R[r * 3 + 2] * c[2]);
+        for (int r = 0; r < 3; ++r) {
+            for (int k = 0; k < 3; ++k) p.r[r * 3 + k] = body.r[r * 3] * R[k] + body.r[r * 3 + 1] * R[3 + k] + body.r[r * 3 + 2] * R[6 + k];
+            p.t[r] = body.t[r] + body.r[r * 3] * off[0] + body.r[r * 3 + 1] * off[1] + body.r[r * 3 + 2] * off[2];
+        }
+        return p;
+    };
+    // (turning right: clockwise to the driver, about the column pointing at them)
+    const double k = -cabin_.steerRatio * 32.0 * M_PI / 180.0;
+    mat(wheel(carPose_[0], k * steerShown), now, u.cur[5]);
+    mat(wheel(prev ? lastCarPose_[0] : carPose_[0], k * (prev ? lastSteerShown_ : steerShown)), prev ? then : now, u.prev[5]);
+    u.info[0] = headlights.lit() ? 1.0f : 0.0f, u.info[1] = (float)gCurveK, u.info[2] = carTunnel_, u.info[3] = cockpitOn() ? 1.0f : 0.0f;
 }
 
 void View3D::drawCarModel(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* pipe, bool shadow) {
     if (!carModelVb_) return;
     if (pipe) SDL_BindGPUGraphicsPipeline(pass, pipe);
+    const uint32_t n = cockpitOn() ? (uint32_t)carModel_.verts.size() : carBodyVerts_;
     CarPartsU u;
     carPartsU(u, shadow);
     SDL_PushGPUVertexUniformData(cmd, 1, &u, sizeof u);
     const SDL_GPUBufferBinding vb{carModelVb_, 0};
     SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
-    SDL_DrawGPUPrimitives(pass, (uint32_t)carModel_.verts.size(), 1, 0, 0);
+    SDL_DrawGPUPrimitives(pass, n, 1, 0, 0);
 }
 
-void View3D::drawTraffic(SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* pipe) {
+void View3D::drawTraffic(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* pipe) {
     if (pipe) SDL_BindGPUGraphicsPipeline(pass, pipe);
     for (int g = 0; g < kCarKindCount * 2; ++g) {
         if (!trafficKindCount_[g] || !trafficKindVerts_[g / 2][g % 2]) continue;
+        SDL_PushGPUVertexUniformData(cmd, 1, trafficWheels_[g / 2], sizeof trafficWheels_[g / 2]);
         const SDL_GPUBufferBinding vb[2] = {{trafficMeshVb_, 0}, {trafficInstVb_, (uint32_t)(trafficKindStart_[g] * sizeof(TrafficInst))}};
         SDL_BindGPUVertexBuffers(pass, 0, vb, 2);
         SDL_DrawGPUPrimitives(pass, trafficKindVerts_[g / 2][g % 2], trafficKindCount_[g], trafficKindFirst_[g / 2][g % 2], 0);

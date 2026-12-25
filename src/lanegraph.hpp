@@ -25,6 +25,7 @@
 // same way, and a lane start with nothing before it splits off the nearest
 // one: links at a point along that lane, not only at its end.
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "intersections.hpp"
@@ -93,6 +94,13 @@ struct LaneGraph {
 };
 
 LaneGraph buildLaneGraph(const std::vector<const Road*>& roads, const std::vector<Intersection>& ixs);
+struct Stamp;
+// The junction paths' heights onto their pads' surfaces (padHeight: as the
+// pad's drawn and collides), where the junction's stamp is given (by index,
+// as the junctions'); they come eased end to end, which on a sloping pad
+// (a raised junction, an overpass's terminal) floats or sinks mid-way.
+// The largest change (m), for checking.
+double drapeOnPads(LaneGraph& g, const std::vector<std::shared_ptr<const Stamp>>& pads);
 // Statistics and problems found (RG_LANES).
 void reportLaneGraph(const LaneGraph& g);
 

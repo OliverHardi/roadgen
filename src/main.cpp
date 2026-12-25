@@ -306,6 +306,12 @@ private:
     void enterCar();
     void driveInput(double dt);
     void driveChase(double dt);
+    // First person (V while driving): the head's motion, springs on the
+    // car's acceleration (main.cpp: driveHead; View3D::cockpitHead).
+    void driveHead(double dt);
+    double headOff_[3] = {}, headVel_[3] = {}, carV_[3] = {}, carA_[3] = {};
+    PhysVec lastCarP_{};
+    bool haveCarP_ = false;
     double driveT_ = 0;  // (RG_DRIVE: driven so far; -1: done)
     uint64_t shotStatusMs_ = 0;
     std::atomic<uint64_t> panBeat_{0};
@@ -3240,7 +3246,8 @@ void App::enterCar() {
         at = hit;
     }
     ph->placeCar(at, yaw);
-    driving_ = true, chaseYaw_ = yaw, chaseOrbit_ = 0, steer_ = 0;
+    driving_ = true, chaseYaw_ = yaw, chaseOrbit_ = 0, steer_ = 0, haveCarP_ = false;
+    for (int k = 0; k < 3; ++k) headOff_[k] = headVel_[k] = carV_[k] = carA_[k] = 0;
 }
 
 // W / S: throttle / brake (and reverse, once stopped); A / D: steering
@@ -3275,14 +3282,55 @@ void App::driveInput(double dt) {
             ph->placeCar(ground ? hit : p, ph->carYaw());
         }
     }
-    // (less lock at speed: up to 3x what the tyres can hold there, ~1.2 g
-    // round a 2.8 m wheelbase: angle ~ L a / v^2; full lock, 32 deg, below ~11 m/s)
-    want *= std::min(1.0, 3.0 * 2.8 * 12.0 / std::max(speed * speed, 1.0) / (32.0 * M_PI / 180.0));
-    const double rate = (std::abs(want) > std::abs(steer_) ? 2.5 : 4.0) * dt;
+    // Off the pedals: a little braking below ~20 km/h (more the slower),
+    // held on hard once all but stopped (it doesn't roll away on a slope).
+    if (throttle == 0 && brake == 0) {
+        const double v = std::abs(speed);
+        brake = v < 0.5 ? 1.0 : std::max(0.0, 0.3 * (1.0 - v / 5.5));
+    }
+    // Steering: the key eases the wheel over (steer_: -1..1); what it turns
+    // the wheels is gentle near the middle (a tap: a small correction),
+    // full at the ends. Less lock at speed: up to 3x what the tyres can
+    // hold there, ~1.2 g round a 2.8 m wheelbase: angle ~ L a / v^2; full
+    // lock, 32 deg, below ~11 m/s.
+    const double rate = (std::abs(want) > std::abs(steer_) ? 2.0 : 4.0) * dt;
     steer_ += std::clamp(want - steer_, -rate, rate);
-    ph->driveCar(throttle, steer_, brake, hand);
+    const double steer = steer_ * (0.25 + 0.75 * std::abs(steer_)) *
+                         std::min(1.0, 3.0 * 2.8 * 12.0 / std::max(speed * speed, 1.0) / (32.0 * M_PI / 180.0));
+    ph->driveCar(throttle, steer, brake, hand);
     ph->step(dt);
+    v3_.steerShown = steer;
     driveChase(dt);
+    driveHead(dt);
+}
+
+// The head in the cockpit: pushed back by the car speeding up, forward by
+// braking, out of a turn, jolted by bumps (each a damped spring on the
+// car's acceleration in its own frame, ~3 cm a g), the view pitching and
+// rolling a little with it.
+void App::driveHead(double dt) {
+    Physics* ph = v3_.physics();
+    if (!ph || !ph->hasCar() || dt <= 0) return;
+    const PhysVec p = ph->carPosition();
+    if (!haveCarP_) lastCarP_ = p, haveCarP_ = true;
+    const double v[3] = {(p.x - lastCarP_.x) / dt, (p.y - lastCarP_.y) / dt, (p.z - lastCarP_.z) / dt};
+    lastCarP_ = p;
+    const double ease = 1.0 - std::exp(-dt / 0.06);  // (the acceleration smoothed: the steps' jitter out)
+    for (int k = 0; k < 3; ++k) {
+        const double a = std::clamp((v[k] - carV_[k]) / dt, -40.0, 40.0);
+        carA_[k] += (a - carA_[k]) * ease, carV_[k] = v[k];
+    }
+    const double yaw = ph->carYaw(), cy = std::cos(yaw), sy = std::sin(yaw);
+    // (the car's frame: x left, y up, z forward)
+    const double aCar[3] = {-sy * carA_[0] + cy * carA_[1], carA_[2], cy * carA_[0] + sy * carA_[1]};
+    const double k = 60.0, c = 2.0 * 0.6 * std::sqrt(k), gain[3] = {0.18, 0.12, 0.18};
+    for (int i = 0; i < 3; ++i) {
+        headVel_[i] += (-k * headOff_[i] - c * headVel_[i] - gain[i] * aCar[i]) * dt;
+        headOff_[i] = std::clamp(headOff_[i] + headVel_[i] * dt, -0.07, 0.07);
+    }
+    v3_.cockpitHead[0] = headOff_[0], v3_.cockpitHead[1] = headOff_[1], v3_.cockpitHead[2] = headOff_[2];
+    v3_.cockpitHead[3] = headOff_[2] * 0.6;   // (lunging forward: looking a little down)
+    v3_.cockpitHead[4] = -headOff_[0] * 0.8;  // (thrown to a side: the view tilting with the head)
 }
 
 // The chase camera: behind and over the car, swinging round after it.
@@ -3302,11 +3350,14 @@ void App::driveChase(double dt) {
 
 void App::handleInput() {
     ImGuiIO& io = ImGui::GetIO();
-    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_V)) toggle3D();
+    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_V)) {
+        if (view3d_ && driving_) v3_.cockpit = !v3_.cockpit;  // (driving: first person / chase)
+        else toggle3D();
+    }
     if (view3d_) {
         if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_C)) {
             if (driving_) {
-                driving_ = false;
+                driving_ = false, v3_.cockpit = false, haveCarP_ = false;
                 if (Physics* ph = v3_.physics()) ph->removeCar();
             } else {
                 enterCar();
@@ -4225,6 +4276,13 @@ void App::run() {
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(gpu_.device());
         SDL_GPUTexture* target = nullptr;
         uint32_t tw = (uint32_t)fw, th = (uint32_t)fh;
+        // Driving: the Panini projection (a wider view, its sides squeezed;
+        // straight ahead as big as ever), else the plain 60 degrees.
+        {
+            const bool drive = driving_ && view3d_;
+            const double fov = std::clamp(drive ? (double)post_.p.driveFov : 60.0, 20.0, 120.0) * M_PI / 180.0;
+            v3_.cam.fovY = post_.setPanini(drive ? post_.p.panini : 0.0, fov, (double)std::max(1, fw) / std::max(1, fh));
+        }
         if (!opt_.shot.empty()) {
             if (!offscreen_ || offW_ != tw || offH_ != th) {
                 if (offscreen_) SDL_ReleaseGPUTexture(gpu_.device(), offscreen_);
@@ -4337,6 +4395,7 @@ void App::run() {
                     scene3d = taa_.resolve(cmd, hdr_, sceneDist_, renderW_, renderH_, tw, th, tf, noMotion ? nullptr : v3_.motion());
                 }
                 if (prof_.active && taa_.p.on) profMark(cmd, "taa");
+                post_.noFlare = v3_.inCockpit();
                 post_.expose(cmd, hdr_, !opt_.shot.empty());  // (the exposure, bloom and flare from the render-size scene: soft anyway)
                 if (prof_.active) profMark(cmd, "post: exposure, bloom, flare");
             }
@@ -4384,7 +4443,7 @@ void App::run() {
         // throttle on, or after=0: braking to a stop and staying).
         if (static const char* drv = std::getenv("RG_DRIVE"); drv && !opt_.shot.empty() && view3d_ && (idle || driving_) && driveT_ >= 0) {
             const double T = std::atof(drv), st = std::strchr(drv, ',') ? std::atof(std::strchr(drv, ',') + 1) : 0.0;
-            if (!driving_) enterCar(), driveT_ = 0;
+            if (!driving_) enterCar(), driveT_ = 0, v3_.cockpit = std::getenv("RG_COCKPIT") != nullptr;  // (RG_COCKPIT: the shot from the driver's seat)
             if (Physics* ph = v3_.physics(); ph && ph->hasCar() && driveT_ < T) {
                 // (waits while the cells under the car aren't in)
                 const PhysVec p = ph->carPosition();
@@ -4393,6 +4452,7 @@ void App::run() {
                     ph->step(1.0 / 60.0);
                     driveT_ += 1.0 / 60.0;
                     driveChase(1.0 / 60.0);
+                    driveHead(1.0 / 60.0);
                     if (std::fmod(driveT_ + 1e-6, 1.0) < 1.0 / 60.0)
                         std::printf("drive %.0f s: (%.1f, %.1f, %.2f) %.1f km/h gear %d tilt %.1f deg\n", driveT_, p.x, p.y, p.z, ph->carSpeed() * 3.6, ph->carGear(), ph->carTilt());
                 }
@@ -4894,7 +4954,7 @@ void App::run() {
                                         const auto t0 = std::chrono::steady_clock::now();
                                         buildBridge(e.road, T_, Bd, b, lod, {}, w0, w1);
                                         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                                        if (ms > x.ms[lod]) x.ms[lod] = ms, x.tris[lod] = buf.size() / 48;
+                                        if (ms > x.ms[lod]) x.ms[lod] = ms, x.tris[lod] = buf.size() / (3 * kVtxBytes);
                                     }
                                 total += x.ms[0];
                                 bt.push_back(x);

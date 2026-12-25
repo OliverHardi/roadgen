@@ -12,7 +12,7 @@ layout(set = 1, binding = 0) uniform Motion { mat4 uViewProj; mat4 uFlat; mat4 u
 #else
 layout(set = 1, binding = 0) uniform Frame { mat4 uViewProj; vec4 uCam; vec4 uFog; };
 #endif
-layout(set = 1, binding = 1) uniform Parts { mat4 uCur[5]; mat4 uPrev[5]; vec4 uInfo; };  // uInfo: lights on (0..1), the curvature, how far into a tunnel (0..1)
+layout(set = 1, binding = 1) uniform Parts { mat4 uCur[6]; mat4 uPrev[6]; vec4 uInfo; };  // (the body, wheels, steering wheel) uInfo: lights on (0..1), the curvature, how far into a tunnel (0..1), in the cockpit (1: the glass hidden)
 #ifdef MOTION
 layout(location = 0) out vec4 vCur;
 layout(location = 1) out vec4 vPrev;
@@ -39,7 +39,7 @@ void main() {
     vRel = cur;
     vNormal = mat3(uCur[k]) * aNormal;
     vTunnel = uInfo.z;
-    vMat = vec3(float((pk >> 3) & 3), float((pk >> 5) & 31) / 31.0, float((pk >> 10) & 31) / 31.0);
+    vMat = vec3(float((pk >> 3) & 3) + ((pk & 32768) != 0 ? 4.0 : 0.0), float((pk >> 5) & 31) / 31.0, float((pk >> 10) & 31) / 31.0);  // (kind 4: the cabin's, interior.hpp)
     // (alpha for road.frag's CAR: 1 as it is, over 1 glowing by that much)
     vCol = vec4(aCol.rgb, aCol.a < 0.5 ? 1.0 + 4.0 * uInfo.x : 1.0);
 #ifdef SHADOW
@@ -48,4 +48,5 @@ void main() {
     gl_Position = uViewProj * vec4(vRel * 0.996, 1.0);
 #endif
 #endif
+    if (uInfo.w > 0.5 && ((pk >> 3) & 3) == 2) gl_Position = vec4(0.0, 0.0, 2.0, 1.0);  // (the cockpit: the glass not drawn, nor its shadow: past the far side, clipped)
 }

@@ -115,6 +115,9 @@ struct TrafficCar {
     double x = 0, y = 0, z = 0, yaw = 0, pitch = 0, roll = 0;
     double px = 0, py = 0, pz = 0, pyaw = 0, ppitch = 0, proll = 0;
     bool posed = false;
+    // Its wheels: turned (rad, as rolled; and by how much this frame) and
+    // the front ones steered (rad, + left), now and last frame.
+    double spin = 0, dSpin = 0, steer = 0, psteer = 0;
     // The nearest obstacle ahead on its lane (last step): the gap to it, its speed.
     double blockGap = 1e9, blockV = 0;
     double pause = 0;         // s it stays stopped (bumped by the driven car), then drives on

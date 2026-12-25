@@ -479,6 +479,33 @@ void junctionConflicts(LaneGraph& G, const Intersection& ix, size_t first) {
 
 }  // namespace
 
+// Inside a pad's outline (even-odd).
+static bool inPad(const Stamp& st, V2 p) {
+    bool in = false;
+    const auto& o = st.outline;
+    for (size_t i = 0, j = o.size() - 1; i < o.size(); j = i++)
+        if ((o[i].y > p.y) != (o[j].y > p.y) && p.x < o[j].x + (o[i].x - o[j].x) * (p.y - o[j].y) / (o[i].y - o[j].y)) in = !in;
+    return in;
+}
+
+double drapeOnPads(LaneGraph& g, const std::vector<std::shared_ptr<const Stamp>>& pads) {
+    double worst = 0;
+    static const bool dbg = std::getenv("RG_LANES") != nullptr;
+    for (LanePath& L : g.lanes) {
+        if (L.ix < 0 || (size_t)L.ix >= pads.size() || !pads[L.ix]) continue;
+        const Stamp& st = *pads[L.ix];
+        for (LP3& p : L.pts) {
+            const double z = padHeight(st, {p.x, p.y});
+            if (dbg && std::abs(z - p.z) > worst)
+                std::printf("  drape: lane type %d ix %d at %.1f %.1f: %.2f -> %.2f (inside the pad: %d)\n", L.type, L.ix, p.x, p.y, p.z, z,
+                            (int)inPad(st, {p.x, p.y}));
+            worst = std::max(worst, std::abs(z - p.z));
+            p.z = z;
+        }
+    }
+    return worst;
+}
+
 LaneGraph buildLaneGraph(const std::vector<const Road*>& roads, const std::vector<Intersection>& ixs) {
     LaneGraph G;
     std::unordered_map<EdgeKey, Claims, EdgeKeyHash> claims;

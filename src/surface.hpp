@@ -21,6 +21,13 @@ enum class Paint : uint8_t { Asphalt, Shoulder, GrassMedian, PavedMedian };
 // Broken lines (lane lines, a two-lane road's centre line): the US standard,
 // 10 ft dashes 30 ft apart (MUTCD 3A.06), on a fixed pattern along the road.
 constexpr double kDashOn = 3.048, kDashPeriod = 12.192;
+// Widths (MUTCD 3A.05): a normal line 4 in on conventional roads, 6 in on
+// freeways and their ramps; a wide line twice that. A double line: two
+// normal lines 4 in apart. Dotted (an added or dropped lane, 3B.04): wide,
+// 3 ft dots 9 ft apart.
+constexpr double kLineNarrow = 0.1016, kLineFreeway = 0.1524, kDoubleGap = 0.1016;
+constexpr double kDotOn = 0.9144, kDotPeriod = 3.6576;
+inline double lineWidth(const Road& r) { return r.isRamp || r.roadClass == kFreeway ? kLineFreeway : kLineNarrow; }
 
 // Paint: centre polylines, each a solid stretch or a single dash.
 struct PaintLine {

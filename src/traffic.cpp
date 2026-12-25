@@ -527,7 +527,7 @@ void Traffic::update(const LaneGraph& g, V2 focus, double dt, double now) {
     }
     prepare(g);
     placeObstacles(g);
-    for (TrafficCar& c : cars_) c.px = c.x, c.py = c.y, c.pz = c.z, c.pyaw = c.yaw, c.ppitch = c.pitch, c.proll = c.roll;
+    for (TrafficCar& c : cars_) c.px = c.x, c.py = c.y, c.pz = c.z, c.pyaw = c.yaw, c.ppitch = c.pitch, c.proll = c.roll, c.psteer = c.steer;
     const double span = std::min(dt, 0.25);
     const int n = std::max(1, (int)std::ceil(span / 0.05));
     for (int i = 0; i < n; ++i) step(g, focus, span / n, now - span + span * (i + 1) / n);
@@ -541,6 +541,17 @@ void Traffic::update(const LaneGraph& g, V2 focus, double dt, double now) {
         // Drawn turning no faster than 1.5 rad/s, or v/5 m (smooths kinks where lanes join).
         const double lim = std::max(1.5, c.v / 5.0) * span, turn = std::remainder(c.yaw - c.pyaw, 2 * M_PI);
         if (std::abs(turn) > lim) c.yaw = c.pyaw + std::copysign(lim, turn);
+        // Wheels: rolled as far as it drove; the fronts steered to the
+        // turn it's drawn making (a bicycle's: atan(wheelbase / radius)), eased.
+        {
+            const CarKind& K = kCarKinds[c.kind];
+            const double moved = std::hypot(c.x - c.px, c.y - c.py, c.z - c.pz);
+            c.dSpin = moved / std::max(0.1f, K.wheelR);
+            c.spin = std::fmod(c.spin + c.dSpin, 2 * M_PI);
+            const double rate = std::remainder(c.yaw - c.pyaw, 2 * M_PI) / std::max(span, 1e-3);
+            const double want = c.v > 0.5 ? std::clamp(std::atan((K.frontAxle - K.rearAxle) * rate / c.v), -0.6, 0.6) : c.steer;
+            c.steer += (want - c.steer) * std::min(1.0, span * 6.0);
+        }
         // Check: drawn moves no longer than it drove (and a little).
         if (std::hypot(c.x - c.px, c.y - c.py) > (c.v + 4.0) * span + 0.3) {
             ++st_.poseJumps;

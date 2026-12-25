@@ -103,6 +103,8 @@ add_executable(roadgen
   src/scatter.cpp
   src/crush.cpp
   src/carmodel.cpp
+  src/interior.cpp
+  src/props.cpp
   src/trees.cpp
   src/sky.cpp
   src/shadows.cpp

@@ -310,6 +310,7 @@ std::vector<CarVertex> trafficMesh(const CarModel& m, size_t tris, bool repaint)
         CarVertex o = v;
         o.x = p[2], o.y = p[0], o.z = p[1], o.nx = v.nz, o.ny = v.nx, o.nz = v.ny;  // (its x left, y up, z forward: to x forward, y left, z up)
         int q = pk & ~7;
+        if (!tris && part >= 1 && part <= 4) q |= part;  // (the near version's wheels: turned and steered by trafficmodel.vert)
         if (repaint && (pk >> 3 & 3) == 1) {
             const uint32_t g = (uint32_t)std::lround(std::clamp(0.5 * lum(v.rgba) / mean, 0.0, 1.0) * 255.0);
             o.rgba = (v.rgba & 0xff000000u) | g | g << 8 | g << 16, q += 32768;

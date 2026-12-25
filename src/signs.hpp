@@ -91,8 +91,11 @@ struct ExitSign {
 // triangles into `panels` (from B's origin). `legs`: its junction legs;
 // `exits`: a freeway's exits (their guide signs: 1 mile and 1/2 mile ahead
 // beside the road, an overhead one over the exit lane before the gore).
+// props (the full detail): the signs on posts as props (props.hpp) there instead.
+struct Prop;
 void buildRoadSigns(const Road& r, const Terrain& T, const Earthworks& ew, const Stamp& st,
                     const std::vector<std::pair<double, double>>& ranges, const std::vector<GoreSpan>& spans, const std::vector<Gore>& gores,
-                    const std::vector<SignLeg>& legs, const std::vector<ExitSign>& exits, Builder& B, std::vector<uint8_t>& panels, int lod);
+                    const std::vector<SignLeg>& legs, const std::vector<ExitSign>& exits, Builder& B, std::vector<uint8_t>& panels, int lod,
+                    std::vector<Prop>* props = nullptr);
 
 }  // namespace rg

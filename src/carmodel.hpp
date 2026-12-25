@@ -37,8 +37,9 @@ bool loadCarModel(const std::string& name, CarModel& out);
 
 // A traffic car's mesh from a model (traffic.hpp's kinds; trafficmodel.vert):
 // its wheels where they sit at rest, in the traffic's frame (x forward, y
-// left, z up, from the ground under its middle), every vertex the body's
-// (part 0). tris > 0: simplified to about that many triangles (its far
+// left, z up, from the ground under its middle); the near version's wheels
+// keep their part (1..4, spun and steered round their centres), the far's
+// all the body's (part 0). tris > 0: simplified to about that many triangles (its far
 // version). repaint: its paint a shade (+ 32768 on the part), for the
 // car's own colour over it (that shade times 2).
 std::vector<CarVertex> trafficMesh(const CarModel& m, size_t tris, bool repaint);

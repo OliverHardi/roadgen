@@ -14,6 +14,9 @@ layout(location = 4) in vec4 iCur;    // camera-relative position (m), heading (
 layout(location = 5) in vec4 iPrev;   // (last frame's, from the camera then)
 layout(location = 6) in vec4 iPaint;  // colour, pitch (rad, nose up)
 layout(location = 7) in vec4 iTilt;   // roll (rad, its left side up), last frame's roll, last frame's pitch; w: how far into a tunnel (0..1), + 2 its lights on
+layout(location = 8) in vec4 iWheel;  // its wheels: turned (rad, as rolled), the fronts steered (rad, + left); last frame's
+// (its kind's: drawn a kind at a time)
+layout(set = 1, binding = 1) uniform Wheels { vec4 uWheel[4]; };  // the wheels' centres (its frame), radius
 #ifdef MOTION
 layout(set = 1, binding = 0) uniform Motion { mat4 uViewProj; mat4 uFlat; mat4 uPrevFlat; vec4 uSun; };
 layout(location = 0) out vec4 vCur;
@@ -35,11 +38,33 @@ mat3 frame(float yaw, float pitch, float roll) {
     mat3 Y = mat3(c, s, 0, -s, c, 0, 0, 0, 1);
     return Y * P * R;
 }
+// A wheel (part 1..4: front left, front right, rear left, rear right):
+// rolled about its axle (y) by spin, a front one steered about z; else as is.
+mat3 wheelTurn(int part, float spin, float steer) {
+    float cs = cos(spin), ss = sin(spin);
+    mat3 S = mat3(cs, 0, -ss, 0, 1, 0, ss, 0, cs);  // (top forward as it rolls on)
+    if (part > 2) return S;
+    float c = cos(steer), s = sin(steer);
+    return mat3(c, s, 0, -s, c, 0, 0, 0, 1) * S;
+}
 void main() {
-    mat3 M = frame(iCur.w, iPaint.w, iTilt.x);
-    vec3 cur = iCur.xyz + M * aPos;
+    int wp = int(aPart + 0.5) & 7;
+    vec3 pos = aPos, nrm = aNormal;
 #ifdef MOTION
-    vec3 prev = iPrev.xyz + frame(iPrev.w, iTilt.z, iTilt.y) * aPos;
+    vec3 pPos = aPos;
+#endif
+    if (wp >= 1 && wp <= 4) {
+        vec3 c = uWheel[wp - 1].xyz;
+        mat3 W = wheelTurn(wp, iWheel.x, iWheel.y);
+        pos = c + W * (aPos - c), nrm = W * aNormal;
+#ifdef MOTION
+        pPos = c + wheelTurn(wp, iWheel.z, iWheel.w) * (aPos - c);
+#endif
+    }
+    mat3 M = frame(iCur.w, iPaint.w, iTilt.x);
+    vec3 cur = iCur.xyz + M * pos;
+#ifdef MOTION
+    vec3 prev = iPrev.xyz + frame(iPrev.w, iTilt.z, iTilt.y) * pPos;
     vRel = cur;
     vCur = uFlat * vec4(cur, 1.0);
     vPrev = uPrevFlat * vec4(prev, 1.0);
@@ -49,7 +74,7 @@ void main() {
     bool on = iTilt.w >= 1.5, light = aCol.a < 0.5;
     vRel = cur;
     vRel.z -= dot(vRel.xy, vRel.xy) * kCurve;
-    vNormal = M * aNormal;
+    vNormal = M * nrm;
     vTunnel = iTilt.w - (on ? 2.0 : 0.0);
     vMat = vec3(float((pk >> 3) & 3), float((pk >> 5) & 31) / 31.0, float((pk >> 10) & 31) / 31.0);
     vCol = vec4((pk & 32768) != 0 ? min(iPaint.rgb * aCol.r * 2.0, vec3(1.0)) : aCol.rgb, light && on ? 5.0 : 1.0);

@@ -136,7 +136,8 @@ void Post::fill(U& u, bool snap) const {
     u.b[0] = p.minEV, u.b[1] = p.maxEV, u.b[2] = std::max(0.01f, p.brighten), u.b[3] = std::max(0.01f, p.darken);
     u.c[0] = snap ? 1.0f : 0.0f, u.c[1] = p.agx ? (float)std::clamp(p.look, 0, 2) : -1.0f, u.c[2] = p.saturation;
     for (int k = 0; k < 4; ++k) u.d[k] = sun_[k], u.f[k] = sunCol_[k];
-    u.e[0] = p.effects ? p.bloom : 0.0f, u.e[1] = p.effects ? p.flare : 0.0f, u.e[2] = p.glare, u.e[3] = p.flareThreshold;
+    for (int k = 0; k < 4; ++k) u.g[k] = pan_[k];
+    u.e[0] = p.effects ? p.bloom : 0.0f, u.e[1] = p.effects && !noFlare ? p.flare : 0.0f, u.e[2] = p.glare, u.e[3] = p.flareThreshold;
 }
 
 void Post::pass(SDL_GPUCommandBuffer* cmd, SDL_GPUGraphicsPipeline* pipe, SDL_GPUTexture* dst, bool load, SDL_GPUTexture* src, const U* u) {
@@ -205,10 +206,34 @@ void Post::tonemap(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* rp, SDL_GPUText
     U u;
     fill(u, false);
     SDL_BindGPUGraphicsPipeline(rp, tonePipe_);
-    const SDL_GPUTextureSamplerBinding tb[4] = {{hdr, nearest_}, {exposure_[cur_], nearest_}, {bloom_[0], linear_}, {flare_, linear_}};
+    const SDL_GPUTextureSamplerBinding tb[4] = {{hdr, linear_}, {exposure_[cur_], nearest_}, {bloom_[0], linear_}, {flare_, linear_}};
     SDL_BindGPUFragmentSamplers(rp, 0, tb, 4);
     SDL_PushGPUFragmentUniformData(cmd, 0, &u, sizeof u);
     SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+}
+
+double Post::setPanini(double d, double fovY, double aspect) {
+    d = std::clamp(d, 0.0, 1.0);
+    if (d <= 1e-3) {
+        for (float& f : pan_) f = 0.0f;
+        shownAcross_ = (float)(2.0 * std::atan(std::tan(0.5 * fovY) * aspect) * 180.0 / M_PI);
+        return fovY;
+    }
+    // The crop: how far in the screen's edge must come (as a fraction) for
+    // the render's edge, e (tan), to reach it: through the cylinder.
+    auto edge = [d](double e) {
+        const double cylMinusD = 1.0 / std::sqrt(e * e + 1.0);
+        return e * cylMinusD * (1.0 + d) / (cylMinusD + d) / e;
+    };
+    auto scale = [&](double ty) { return std::min(edge(ty * aspect), edge(ty)); };
+    // Straight ahead the projection's 1:1, so the screen shows the render's
+    // tan times the scale there: wider until that's fovY's.
+    const double t0 = std::tan(0.5 * fovY);
+    double t = t0;
+    for (int i = 0; i < 40; ++i) t = t0 / scale(t);
+    pan_[0] = (float)d, pan_[1] = (float)scale(t), pan_[2] = (float)(t * aspect), pan_[3] = (float)t;
+    shownAcross_ = (float)(2.0 * std::atan(t * aspect) * 180.0 / M_PI);
+    return 2.0 * std::atan(t);
 }
 
 void Post::ui() {
@@ -229,6 +254,10 @@ void Post::ui() {
     ImGui::SliderFloat("lens flare", &p.flare, 0.0f, 3.0f, "%.2f");
     ImGui::SliderFloat("flare threshold", &p.flareThreshold, 0.2f, 20.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
     ImGui::SliderFloat("sun glare", &p.glare, 0.0f, 3.0f, "%.2f");
+    ImGui::SeparatorText("driving view");
+    ImGui::SliderFloat("fov (deg, up and down)", &p.driveFov, 35.0f, 100.0f, "%.0f");
+    ImGui::SliderFloat("Panini", &p.panini, 0.0f, 1.0f, "%.2f");
+    ImGui::Text("seen across: %.0f deg", shownAcross_);
     ImGui::PopID();
 }
 
@@ -241,7 +270,7 @@ bool Post::set(const std::string& spec) {
                     {"look", nullptr, nullptr, &p.look},             {"saturation", &p.saturation, nullptr, nullptr},
                     {"bloom", &p.bloom, nullptr, nullptr},           {"flare", &p.flare, nullptr, nullptr},
                     {"flareThreshold", &p.flareThreshold, nullptr, nullptr}, {"glare", &p.glare, nullptr, nullptr},
-                    {"effects", nullptr, &p.effects, nullptr}};
+                    {"effects", nullptr, &p.effects, nullptr}, {"panini", &p.panini, nullptr, nullptr}, {"driveFov", &p.driveFov, nullptr, nullptr}};
     std::stringstream ss(spec);
     std::string kv;
     bool ok = true;

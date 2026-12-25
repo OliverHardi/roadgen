@@ -37,6 +37,7 @@
 #include "sky.hpp"
 #include "crush.hpp"
 #include "carmodel.hpp"
+#include "interior.hpp"
 #include "trees.hpp"
 #include "intersections.hpp"
 #include "physics.hpp"
@@ -44,6 +45,7 @@
 #include "noise.hpp"
 #include "poles.hpp"
 #include "signs.hpp"
+#include "props.hpp"
 #include "signals.hpp"
 #include "lanegraph.hpp"
 #include "router.hpp"
@@ -60,6 +62,7 @@ struct Camera3D {
 
 class View3D {
 public:
+    bool inCockpit() const { return cockpitOn(); }  // (the driver's view this frame)
     bool init(Gpu& gpu, SDL_GPUTextureFormat colorFormat, SDL_GPUSampleCount samples);
     void shutdown();
     void reset(bool terrain = true);  // world changed: drop road meshes (and terrain tiles)
@@ -104,6 +107,12 @@ public:
     // red posts (--lanes, RG_LANES; RG_LANES also prints its checks).
     bool showLanes = std::getenv("RG_LANES") != nullptr;
     std::string carName = "coupe";
+    // First person (V while driving): the camera at the driver's eyes, the
+    // cabin drawn, the glass hidden; the head's motion over that (main.cpp:
+    // offset in the car's frame (m: x left, y up, z forward), pitch, roll (rad)).
+    bool cockpit = false;
+    double cockpitHead[5] = {};
+    double steerShown = 0;  // the steering (-1..1, + right), for the steering wheel
     bool carReflections = true;  // (its materials' reflections: carrefl.frag)  // the driven car's model (assets/cars/<name>.glb; --car); none or "box": the placeholder boxes
     bool laneArrows = true;  // turn arrows on the lanes coming up to junctions (needs the lane graph)
     // The collision world (static: the ground and paved surfaces, things by
@@ -187,6 +196,12 @@ private:
     void checkPhysics(V2 focus, const std::vector<RoadRef>& roads, const std::vector<Intersection>& ixs);
     std::unique_ptr<Physics> phys_;
     void setSolids(uint64_t group, std::vector<Builder::Solid>&& v);
+    // Roadside props (props.hpp): a road's, from its full detail's build.
+    // Standing: drawn per road cell with that detail; near the car, sleeping
+    // bodies; hit: loose (drawn where their bodies are, then where they lie).
+    void setProps(uint64_t road, std::vector<Prop>&& v);
+    void updateProps();
+    void buildLoose();
     std::unordered_map<uint64_t, std::unordered_map<uint64_t, std::vector<PhysBox>>> solids_;  // group -> phys cell -> boxes
     std::unordered_set<uint64_t> solidsDirty_;                                                 // phys cells
     size_t physSolids_ = 0;
@@ -244,8 +259,11 @@ private:
     // the tunnel, roof height, half width.
     struct Portal { V2 c, dir; double roof, hw, rise, wall, grade, bank; };  // roof: the crown; grade into the tunnel, bank: rise per m to its left
     std::vector<Portal> portals_;
-    // How far into a tunnel a point is (0 outside, at a mouth; 1 well in): under the hill (the raw ground over it),
-    // past the nearest mouth as road.frag's tunnelIn has it.
+    // The tunnels' roads, piece by piece (between samples): its middle, half width, road height at each end.
+    struct TunnelSeg { V2 a, b; double za, zb, hw; };
+    std::vector<TunnelSeg> tunnelSegs_;
+    // How far into a tunnel a point is (0 outside, at a mouth; 1 well in): within a tunnel's
+    // tube (tunnelSegs_), past the nearest mouth as road.frag's tunnelIn has it.
     double tunnelDepth(double x, double y, double z) const;
     float carTunnel_ = 0.0f;  // (the driven car's, eased)
     uint64_t stampSerial_ = 0, lastPlan_ = 0;
@@ -309,6 +327,13 @@ private:
     SDL_GPUSampler* repeat_ = nullptr;                             // trilinear, anisotropic (4x), wrapping: the ground's colour
     SDL_GPUSampler* repeatPlain_ = nullptr;                        // trilinear, wrapping: its variation, normals
     float grassMean_[4] = {0.5f, 0.5f, 0.5f, 1};                   // the diffuse texture's mean colour
+    // The roads' surfaces (assets/textures/asphalt, gravel): their maps (mipmapped), colour maps' means; read or stand-ins.
+    // asphalt, gravel, rock, forest floor (terrain.frag binds gravel to forest in one run), the concretes:
+    // board-formed, flat, brushed (assets/textures/<name>/)
+    static constexpr int kSurfaces = 7;
+    SDL_GPUTexture *surfaceDiff_[kSurfaces] = {}, *surfaceNrm_[kSurfaces] = {};
+    float surfaceMean_[kSurfaces][3] = {};
+    bool surfaceOk_[kSurfaces] = {};
     bool loadGroundTextures();
     SDL_GPUTexture* heights_ = nullptr;  // RGBA32F array (height, forest, detail mask, water surface), one layer per tile
     SDL_GPUTexture* canopy_ = nullptr;   // R8 array beside it: the woods' cover for trees (woodsCover), for the canopy shell
@@ -357,6 +382,21 @@ private:
     uint64_t lanesSig_ = 0, lanesBuilt_ = 0;
     V2 lanesAt_{1e30, 1e30};
     Mesh lanesMesh_, solidsMesh_, carMesh_;
+    struct PropCell { Mesh post, panel; };
+    struct RoadProps {
+        std::vector<Prop> props;
+        std::unordered_map<uint64_t, PropCell> cells;  // by road cell (kRoadCell): the ones standing there
+        Box bounds;
+    };
+    std::unordered_map<uint64_t, RoadProps> props_;  // by road key (kept with its RoadLod)
+    void propCells(RoadProps& rp, uint64_t onlyCell, bool all);  // its standing meshes (one cell, or all)
+    void releaseProps(RoadProps& rp);
+    struct PropBody { int body; uint64_t road; size_t index; };
+    std::unordered_map<uint64_t, PropBody> propBodies_;  // standing props near the car: their (sleeping) bodies, by id
+    struct LooseProp { Prop p; int body = -1; double R[9], foot[3]; };
+    std::unordered_map<uint64_t, LooseProp> loose_;  // knocked over, by id (for good)
+    Mesh loosePost_, loosePanel_;
+    bool looseDirty_ = false;
     // Turn arrows painted on the lanes coming up to junctions (from the lane
     // graph's turns), round the camera; rebuilt as the lanes or it move.
     Mesh arrowsMesh_;
@@ -367,7 +407,8 @@ private:
     // then), drawn into motion_ (renderMotion).
     SDL_GPUGraphicsPipeline* motionPipe_ = nullptr;
     // Traffic: its kinds' models in one mesh (near and far versions), an instance a car (TrafficInst), drawn by trafficmodel.vert.
-    struct TrafficInst { float cur[4], prev[4], paint[4], tilt[4]; };  // tilt: roll, last frame's roll, pitch
+    struct TrafficInst { float cur[4], prev[4], paint[4], tilt[4], wheel[4] = {}; };  // tilt: roll, last frame's roll, pitch; wheel: spin, steer, last frame's
+    float trafficWheels_[kCarKindCount][4][4] = {};  // each kind's wheels' centres (its frame: x forward, y left, z up), radius
     // The traffic cars near the driven car as physics bodies (by car id),
     // and the wrecks (cars it hit: free bodies, obstacles to the traffic).
     std::unordered_map<uint32_t, int> trafficBodies_;
@@ -388,7 +429,7 @@ private:
     bool trafficWarmed_ = false;
     uint64_t lanesWant_ = 0;  // (the roads' signature now: lanesSig_ is the built graph's)
     void updateTraffic();
-    void drawTraffic(SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* pipe);
+    void drawTraffic(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* pipe);
     SDL_GPUTexture* motion_ = nullptr;
     SDL_GPUBuffer* motionVb_ = nullptr;
     uint32_t motionCount_ = 0;
@@ -396,13 +437,18 @@ private:
     // The driven car's model (carmodel.hpp): loaded with the physics (its
     // build theirs), its parts' poses this frame and last (motion).
     CarModel carModel_;
+    CarInterior cabin_;            // its cabin (interior.hpp), the cockpit view's
+    uint32_t carBodyVerts_ = 0;    // the model's vertices before the cabin's
+    double lastSteerShown_ = 0, steerNow_ = 0;
+    double nearZ_ = 0.5;           // the projection's near plane (m)
+    bool cockpitOn() const { return cockpit && cabin_.ok && carPosed_; }
     bool carModelOk_ = false;
     SDL_GPUBuffer* carModelVb_ = nullptr;
     SDL_GPUGraphicsPipeline *carModelPipe_ = nullptr, *carModelShadowPipe_ = nullptr, *carModelMotionPipe_ = nullptr, *carReflPipe_ = nullptr;
     PartPose carPose_[5]{}, lastCarPose_[5]{};
     bool carPosed_ = false, lastCarPosed_ = false, castingHeadlights_ = false;
     double carPoseCam_[3]{};
-    struct CarPartsU { float cur[5][16], prev[5][16], info[4]; };
+    struct CarPartsU { float cur[6][16], prev[6][16], info[4]; };  // (the body, four wheels, the steering wheel)
     void carPartsU(CarPartsU& u, bool shadow) const;
     void drawCarModel(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* pipe, bool shadow);
     double lastCam_[3] = {0, 0, 0};

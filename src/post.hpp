@@ -51,11 +51,14 @@ struct PostParams {
     float flare = 1.0f;         // ghosts and the halo
     float flareThreshold = 10.0f;  // exposed: what's brighter makes them (the sun, its glint; not the clouds)
     float glare = 1.0f;         // the sun's glare and starburst
+    float panini = 0.5f;        // driving: the Panini projection's d (0: off; 1: a full cylinder seen from its edge)
+    float driveFov = 60.0f;     // driving: the view's height (deg; straight ahead as big as a plain view this tall)
 };
 
 class Post {
 public:
     PostParams p;
+    bool noFlare = false;  // this frame: no lens flare (the cockpit's view: the windscreen's frame would wash in it)
 
     bool init(Gpu& gpu, SDL_GPUTextureFormat targetFormat, SDL_GPUSampleCount targetSamples);
     void shutdown();
@@ -69,11 +72,19 @@ public:
     // Draws the scene exposed and tone-mapped into the pass (the target's).
     void tonemap(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, SDL_GPUTexture* hdr);
 
+    // The Panini projection this frame (d 0: off), for a view of fovY
+    // (rad) at the aspect: the fov to render with (wider), solved so that
+    // straight ahead looks as big as fovY would show it, the crop
+    // filling the screen.
+    double setPanini(double d, double fovY, double aspect);
+
     void ui();
     bool set(const std::string& spec);
 
 private:
-    struct U { float a[4], b[4], c[4], d[4], e[4], f[4]; };
+    struct U { float a[4], b[4], c[4], d[4], e[4], f[4], g[4]; };
+    float pan_[4] = {};  // Panini: d, the crop's scale, tan half fov across, up
+    float shownAcross_ = 0;  // what's seen across (deg), for the ui
     void fill(U& u, bool snap) const;
 
     Gpu* gpu_ = nullptr;

@@ -322,6 +322,7 @@ struct Physics::Impl {
     Ref<VehicleConstraint> vehicle;
     Ref<VehicleCollisionTester> tester;
     double acc = 0;  // time not yet stepped
+    float brakeIn = 0;  // the driver's brake (0..1), for the assist (step)
     // Where the car was before the last step (what's drawn is between that and now: the frames needn't fall on the steps).
     std::vector<std::array<PhysVec, 8>> prevBoxes;
     CarSpec spec;
@@ -491,7 +492,7 @@ void Physics::placeCar(PhysVec at, double yaw) {
     vs.mAntiRollBars[0].mLeftWheel = 0, vs.mAntiRollBars[0].mRightWheel = 1, vs.mAntiRollBars[0].mStiffness = 1000.0f;
     vs.mAntiRollBars[1].mLeftWheel = 2, vs.mAntiRollBars[1].mRightWheel = 3, vs.mAntiRollBars[1].mStiffness = 1000.0f;
     WheeledVehicleControllerSettings* cs = new WheeledVehicleControllerSettings;
-    cs->mEngine.mMaxTorque = 500.0f;  // (~210 kW: past 200 km/h against the drag)
+    cs->mEngine.mMaxTorque = 850.0f;  // (~360 kW: quick off the line, past 250 km/h against the drag)
     cs->mEngine.mMaxRPM = 6800.0f;
     cs->mDifferentials.resize(1);
     cs->mDifferentials[0].mLeftWheel = 0, cs->mDifferentials[0].mRightWheel = 1;  // front-wheel drive
@@ -519,6 +520,7 @@ void Physics::driveCar(double throttle, double steer, double brake, double handb
     if (!m_->car) return;
     auto* c = static_cast<WheeledVehicleController*>(m_->vehicle->GetController());
     c->SetDriverInput((float)throttle, (float)steer, (float)brake, (float)handbrake);
+    m_->brakeIn = (float)brake;
     if (throttle != 0 || steer != 0 || brake != 0 || handbrake != 0) m_->sys.GetBodyInterface().ActivateBody(m_->car->GetID());
 }
 
@@ -796,6 +798,45 @@ std::vector<std::pair<int, double>> Physics::takeCarHits() {
     return out;
 }
 
+int Physics::addProp(PhysVec foot, double yaw, const std::vector<PhysPropBox>& boxes) {
+    // (Jolt's frame: x, z up, -y; a box's density from its mass)
+    StaticCompoundShapeSettings cs;
+    for (const PhysPropBox& b : boxes) {
+        const Vec3 h(b.half[0], b.half[2], b.half[1]);
+        auto* box = new BoxShape(h, std::min(0.01f, 0.9f * h.ReduceMin()));
+        box->SetDensity(b.mass / std::max(1e-6f, 8.0f * h.GetX() * h.GetY() * h.GetZ()));
+        cs.AddShape(Vec3(b.c[0], b.c[2], -b.c[1]), Quat::sIdentity(), box);
+    }
+    auto r = cs.Create();
+    if (!r.IsValid()) return -1;
+    BodyCreationSettings bs(r.Get(), toJ(foot), Quat::sRotation(Vec3::sAxisY(), (float)yaw), EMotionType::Dynamic, Layers::kMoving);
+    bs.mFriction = 0.7f;
+    bs.mAngularDamping = 0.3f;
+    return store(m_->bodies, m_->sys.GetBodyInterface().CreateAndAddBody(bs, EActivation::DontActivate));
+}
+
+bool Physics::propPose(int body, double R[9], PhysVec& foot) const {
+    const BodyInterface& bi = m_->sys.GetBodyInterface();
+    const BodyID id = m_->bodies[body];
+    if (!bi.IsActive(id)) return false;
+    RVec3 p;
+    Quat q;
+    bi.GetPositionAndRotation(id, p, q);
+    foot = fromJ(p);
+    // (its x: Jolt's x; its y: Jolt's -z; its z: Jolt's y; each back to the world's)
+    const Vec3 ax[3] = {q * Vec3::sAxisX(), q * -Vec3::sAxisZ(), q * Vec3::sAxisY()};
+    for (int c = 0; c < 3; ++c) {
+        R[0 + c] = ax[c].GetX(), R[3 + c] = -ax[c].GetZ(), R[6 + c] = ax[c].GetY();
+    }
+    return true;
+}
+
+void Physics::setVelocity(int body, PhysVec v, PhysVec spin) {
+    BodyInterface& bi = m_->sys.GetBodyInterface();
+    bi.SetLinearAndAngularVelocity(m_->bodies[body], toJf(v.x, v.y, v.z), toJf(spin.x, spin.y, spin.z));
+    bi.ActivateBody(m_->bodies[body]);
+}
+
 void Physics::removeBody(int body) {
     BodyInterface& bi = m_->sys.GetBodyInterface();
     bi.RemoveBody(m_->bodies[body]), bi.DestroyBody(m_->bodies[body]);
@@ -820,6 +861,15 @@ void Physics::step(double dt) {
                 bi.AddForce(m_->car->GetID(), -dir * (0.42f * sp * sp + 0.015f * m_->spec.mass * 9.81f * std::min(1.0f, sp)));
                 const Vec3 down = -(m_->car->GetRotation() * Vec3::sAxisY());
                 bi.AddForce(m_->car->GetID(), down * (0.14f * sp * sp));
+            }
+            // Brake assist: the tyres alone stop it at ~1 g (41 m from 100
+            // km/h); a sports car's brakes on good tyres, ~1.35 g (31 m).
+            // Along its way over the ground, by the wheels touching it.
+            if (m_->brakeIn > 0.0f && sp > 0.3f) {
+                int touching = 0;
+                for (const Wheel* w : m_->vehicle->GetWheels()) touching += w->HasContact();
+                const Vec3 dir = v / sp;
+                bi.AddForce(m_->car->GetID(), -dir * (m_->brakeIn * 0.4f * m_->spec.mass * 9.81f * (float)touching / 4.0f * std::min(1.0f, sp)));
             }
         }
         m_->sys.Update((float)h, 1, m_->temp.get(), m_->jobs.get()), m_->acc -= h;

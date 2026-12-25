@@ -165,6 +165,7 @@ RoadSurface roadSurface(const Road& r, double s0, double s1, const std::vector<G
             if (present(s) && present(s + on)) pl.runs.push_back({pt(s), pt(s + on)});
         if (!pl.runs.empty()) S.lines.push_back(std::move(pl));
     };
+    const double lw = lineWidth(r), dbl = 0.5 * (lw + kDoubleGap);  // (a double line's centres either side)
     for (int sd = 0; sd < 2; ++sd) {
         const auto& L = xs.side[sd];
         const double sg = sd == 0 ? -1.0 : 1.0;
@@ -184,15 +185,15 @@ RoadSurface roadSurface(const Road& r, double s0, double s1, const std::vector<G
                         const bool tr = carriesTraffic(L[i].kind);
                         const double into = !tr ? -0.12 : mk == Marking::Edge ? 0.0 : 0.12;
                         const int gs = i == 0 ? 1 - sd : (i + 1 == L.size() && L[i].kind == LaneKind::Shoulder ? sd : -1);
-                        solid([&](size_t k) { return sg * (bd[sd][k][i] + into); }, 0.15, mk == Marking::EdgeYellow, gs, isK);
+                        solid([&](size_t k) { return sg * (bd[sd][k][i] + into); }, lw, mk == Marking::EdgeYellow, gs, isK);
                         break;
                     }
-                    case Marking::LaneLine: dashes(sd, i, kDashPeriod, kDashOn, 0.15, false, is); break;
-                    case Marking::AuxLine: dashes(sd, i, 6.0, 1.5, 0.4, false, is); break;
-                    case Marking::CentreDashed: dashes(sd, i, kDashPeriod, kDashOn, 0.15, true, is); break;
+                    case Marking::LaneLine: dashes(sd, i, kDashPeriod, kDashOn, lw, false, is); break;
+                    case Marking::AuxLine: dashes(sd, i, kDotPeriod, kDotOn, 2.0 * lw, false, is); break;
+                    case Marking::CentreDashed: dashes(sd, i, kDashPeriod, kDashOn, lw, true, is); break;
                     case Marking::CentreDouble:
-                        solid([](size_t) { return 0.12; }, 0.12, true, -1, isK);
-                        solid([](size_t) { return -0.12; }, 0.12, true, -1, isK);
+                        solid([&](size_t) { return dbl; }, lw, true, -1, isK);
+                        solid([&](size_t) { return -dbl; }, lw, true, -1, isK);
                         break;
                     case Marking::None: break;
                 }
@@ -232,10 +233,12 @@ GoreSurface goreSurface(const Gore& g) {
     };
     auto mid = [](P3 a, P3 b) { return P3{0.5 * (a.x + b.x), 0.5 * (a.y + b.y), 0.5 * (a.z + b.z)}; };
     // Edge lines just inside each lane edge, converging on the tip.
-    PaintLine edges{g.yellow, 0.15, {{}, {}}};
+    // (white: wide channelizing lines; yellow: normal edge lines)
+    const double ew = (g.yellow ? 1.0 : 2.0) * (g.a ? lineWidth(*g.a) : kLineFreeway);
+    PaintLine edges{g.yellow, ew, {{}, {}}};
     for (const GoreStep& s : S) {
-        edges.runs[0].push_back(off(s, -0.125));
-        edges.runs[1].push_back(offB(s, -0.125));
+        edges.runs[0].push_back(off(s, -(0.05 + 0.5 * ew)));
+        edges.runs[1].push_back(offB(s, -(0.05 + 0.5 * ew)));
     }
     G.lines.push_back(std::move(edges));
     // Chevron hatching (not between opposing traffic): a V every 8 m, its

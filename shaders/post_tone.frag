@@ -15,6 +15,7 @@ layout(set = 3, binding = 0) uniform PostU {
     vec4 uSun;  // the sun on screen: uv, its disc's radius (px), in front (1)
     vec4 uFx;   // bloom, lens flare, sun glare, the flare's threshold (exposed)
     vec4 uSunCol;  // the disc's radiance (rgb), its luminance
+    vec4 uPan;     // Panini: its distance d (0: off), the crop's scale, the render's tan of half its fov across, up
 };
 layout(location = 0) out vec4 frag;
 
@@ -43,10 +44,32 @@ vec3 agxLook(vec3 v, float look, float sat) {
     return luma + s * sat * (v - luma);
 }
 
+// The Panini projection (Sharpless et al. 2010; as Unity's): the point on
+// the screen's plane (in tan units) to where the rectilinear render has it.
+// The scene's projected onto a cylinder about the eye, then that seen from
+// d behind its axis: straight ahead as it was, the sides squeezed (no
+// stretching at a wide fov), verticals kept straight.
+vec2 panini(vec2 v, float d) {
+    float dist = 1.0 + d;
+    float hyp2 = v.x * v.x + dist * dist;
+    float isect = v.x * d;
+    float cylMinusD = (-isect * v.x + dist * sqrt(hyp2 - isect * isect)) / hyp2;
+    float cyl = cylMinusD + d;
+    return v * (cyl / dist) / cylMinusD;
+}
+
 void main() {
     vec2 uv = vec2(0.5 + 0.5 * vNdc.x, 0.5 - 0.5 * vNdc.y);
     vec2 sz = vec2(textureSize(uHdr, 0));
-    vec3 c = max(texelFetch(uHdr, ivec2(uv * sz), 0).rgb, vec3(0.0));
+    vec3 c;
+    if (uPan.x > 0.0) {
+        vec2 ext = uPan.zw;
+        vec2 src = panini(vNdc * ext * uPan.y, uPan.x) / ext;
+        uv = vec2(0.5 + 0.5 * src.x, 0.5 - 0.5 * src.y);
+        c = max(textureLod(uHdr, uv, 0.0).rgb, vec3(0.0));
+    } else {
+        c = max(texelFetch(uHdr, ivec2(uv * sz), 0).rgb, vec3(0.0));
+    }
     vec4 ex = texelFetch(uExposure, ivec2(0), 0);
     // Bloom: the 7 levels' sum (each about as bright as the scene) mixed in.
     c = mix(c, textureLod(uBloom, uv, 0.0).rgb / 7.0, uFx.x);
